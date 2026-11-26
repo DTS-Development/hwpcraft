@@ -133,6 +133,8 @@ export class CommandPalette {
     const all: CommandDef[] = [];
     for (const id of this.registry.getAllIds()) {
       const def = this.registry.get(id)!;
+      // PPM 호스트 정책으로 끈 명령은 목록에 올리지 않는다(게이트가 없으면 항상 허용).
+      if (!this.dispatcher.isHostAllowed(id)) continue;
       // canExecute가 항상 false인 stub는 제외
       if (def.canExecute) {
         const ctx = {

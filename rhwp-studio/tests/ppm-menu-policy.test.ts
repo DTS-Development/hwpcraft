@@ -342,6 +342,11 @@ test('오른쪽 버튼 메뉴는 정책이 끈 명령을 만들지 않고 빈 �
   assert.match(src, /if \(!menu\.querySelector\('\.md-item'\)\) return;/);
 });
 
+test('명령 팔레트는 정책이 끈 명령을 목록에 올리지 않는다', () => {
+  const src = codeOnly(read('src/ui/command-palette.ts'));
+  assert.match(src, /for \(const id of this\.registry\.getAllIds\(\)\) \{\s*const def = this\.registry\.get\(id\)!;\s*if \(!this\.dispatcher\.isHostAllowed\(id\)\) continue;/);
+});
+
 test('단축키가 부르는 명령은 정책이 끈 경우 dispatcher 게이트에서 거부된다', () => {
   for (const id of ['format:char-shape', 'edit:cut', 'edit:copy', 'edit:paste', 'format:bold']) {
     const d = new CommandDispatcher({ get: (c: string) => (c === id ? { id: c, execute: () => { throw new Error('실행되면 안 된다'); } } : undefined) } as any, {} as any, {} as any);
