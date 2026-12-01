@@ -657,6 +657,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-collab-ot"
+version = "0.1.0"
+source = "git+https://github.com/DTS-Development/craft-collab-ot.git?rev=f045ec66084716e0f80e25ddc7ce9f662e4cf69a#f045ec66084716e0f80e25ddc7ce9f662e4cf69a"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2197,6 +2206,7 @@ dependencies = [
  "cipher",
  "codepage",
  "console_error_panic_hook",
+ "craft-collab-ot",
  "crc32fast",
  "des",
  "ed25519-dalek",

@@ -346,6 +346,8 @@ tiny-skia = { version = "0.12", optional = true, default-features = false, featu
 pcx = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+# 같은 곳 동시 편집(ppm) 공유 변환 크레이트(git 의존 + 고정 커밋).
+craft-collab-ot = { git = "https://github.com/DTS-Development/craft-collab-ot.git", rev = "f045ec66084716e0f80e25ddc7ce9f662e4cf69a" }
 ttf-parser = "0.25"
 rustybuzz = "0.20"
 resvg = { version = "0.47", default-features = false, features = ["text", "raster-images"] }

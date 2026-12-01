@@ -1178,6 +1178,25 @@ impl Paragraph {
         self.shift_for_control_slot_insert(char_offset);
     }
 
+    /// 인라인 컨트롤 하나를 `controls[control_idx]`, 글자 위치 `char_offset`에 넣는다
+    /// (각주 삽입과 같은 순서: 자리 밀기 → 글자 수·마스크). 동시 편집 반영이 쓴다.
+    pub(crate) fn insert_control_at(
+        &mut self,
+        control_idx: usize,
+        char_offset: usize,
+        ctrl: Control,
+        data: Option<Vec<u8>>,
+    ) {
+        self.align_ctrl_data_records();
+        self.controls.insert(control_idx, ctrl);
+        self.ctrl_data_records.insert(control_idx, data);
+        self.shift_for_inline_control_insert(control_idx, char_offset);
+        self.char_count += CTRL_CHAR_CODE_UNITS;
+        self.control_mask =
+            Self::compute_control_mask_for(&self.text, &self.controls, &self.field_ranges);
+        self.has_para_text = true;
+    }
+
     /// BEGIN/END 슬롯처럼 컨트롤 번호가 늘지 않는 8유닛 삽입에도 사용한다.
     pub(crate) fn shift_for_control_slot_insert(&mut self, char_offset: usize) {
         if self.char_offsets.is_empty() {

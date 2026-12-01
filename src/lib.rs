@@ -7,6 +7,7 @@ use wasm_bindgen::prelude::*;
 pub mod agent;
 pub mod agent_seal;
 pub mod capabilities_schema;
+pub mod collab;
 pub mod diagnostics;
 pub mod docdiff;
 pub mod doclang;
