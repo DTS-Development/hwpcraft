@@ -1,11 +1,10 @@
 use super::*;
 use crate::collab::state::Counter;
-use crate::collab::story::RawIds;
 use craft_collab_ot::client::{Entry, SyncClient};
 use craft_collab_ot::sim::Rng;
 
-/// 모든 쪽이 똑같이 만든 시작 문서: 두 문단, 각주 둘, 굵게 모양이 이미 서식표에 있다(서식 번호가
-/// 쪽마다 같게 — 내용 열쇠는 다음 단계). 각주는 나누기·합치기·지우기로 문단 사이를 옮겨 다닌다.
+/// 모든 쪽이 똑같이 만든 시작 문서: 두 문단, 각주 둘, 굵게. 각주는 나누기·합치기·지우기로 문단
+/// 사이를 옮겨 다닌다.
 fn base() -> DocumentCore {
     let mut core = DocumentCore::new_empty();
     core.create_blank_document_native().expect("빈 문서");
@@ -16,10 +15,6 @@ fn base() -> DocumentCore {
     core.insert_footnote_native(0, 0, 8).unwrap();
     core.split_paragraph_native(0, 0, 5, None).unwrap();
     core
-}
-
-fn char_shapes(core: &DocumentCore) -> String {
-    format!("{:?}", core.document.doc_info.char_shapes)
 }
 
 /// 문단마다 (글, 각주 수).
@@ -50,7 +45,7 @@ struct Site {
 impl Site {
     fn new(n: u64) -> Self {
         let core = base();
-        let st = open_state(&core, &RawIds, &mut Counter(0)).unwrap();
+        let st = open_state(&core, &mut Counter(0)).unwrap();
         Site {
             core,
             st,
@@ -61,18 +56,76 @@ impl Site {
     }
 
     fn capture(&mut self) -> Vec<HwpOp> {
-        capture(&mut self.st, &self.core, &RawIds, &mut self.ids).unwrap()
+        capture(&mut self.st, &self.core, &mut self.ids).unwrap()
     }
 }
 
-/// 문단 하나를 마구 고친다(본문 글·문단 나누기/합치기·굵게).
+/// 새 글자 모양을 만드는 서식(쪽마다 같은 번호에 다른 모양이 생긴다).
+const CHAR_LOOKS: &[&str] = &[
+    r#"{"bold":true}"#,
+    r#"{"italic":true}"#,
+    r#"{"italic":false}"#,
+    r#"{"underline":true}"#,
+    r#"{"underlineType":"Top","underlineShape":2}"#,
+    r##"{"underlineColor":"#00ff00"}"##,
+    r#"{"strikethrough":true,"strikeShape":3}"#,
+    r##"{"strikeColor":"#0000ff"}"##,
+    r#"{"subscript":true}"#,
+    r#"{"superscript":true}"#,
+    r#"{"emboss":true}"#,
+    r#"{"engrave":true}"#,
+    r#"{"kerning":true}"#,
+    r#"{"outlineType":1}"#,
+    r#"{"shadowType":1,"shadowOffsetX":5,"shadowOffsetY":-5}"#,
+    r##"{"shadowColor":"#888888"}"##,
+    r##"{"shadeColor":"#ffff00"}"##,
+    r#"{"emphasisDot":2}"#,
+    r#"{"fontSize":1500}"#,
+    r##"{"textColor":"#ff0000"}"##,
+    r#"{"fontId":1}"#,
+    r#"{"ratios":[80,80,80,80,80,80,80]}"#,
+    r#"{"spacings":[-5,-5,-5,-5,-5,-5,-5]}"#,
+    r#"{"relativeSizes":[90,90,90,90,90,90,90]}"#,
+    r#"{"charOffsets":[3,3,3,3,3,3,3]}"#,
+];
+/// 새 문단 모양을 만드는 서식.
+const PARA_LOOKS: &[&str] = &[
+    r#"{"alignment":"center"}"#,
+    r#"{"alignment":"right"}"#,
+    r#"{"alignment":"split"}"#,
+    r#"{"indent":600}"#,
+    r#"{"marginLeft":1000,"marginRight":500}"#,
+    r#"{"spacingBefore":300,"spacingAfter":200}"#,
+    r#"{"lineSpacing":200}"#,
+    r#"{"lineSpacingType":"Fixed","lineSpacing":1300}"#,
+    r#"{"lineSpacingType":"SpaceOnly","lineSpacing":400}"#,
+    r#"{"lineSpacingType":"Minimum","lineSpacing":300}"#,
+    r#"{"keepWithNext":true,"keepLines":true}"#,
+    r#"{"pageBreakBefore":true,"widowOrphan":true}"#,
+    r#"{"fontLineHeight":true,"singleLine":true}"#,
+    r#"{"autoSpaceKrEn":true,"autoSpaceKrNum":true}"#,
+    r#"{"englishBreakUnit":1,"koreanBreakUnit":1}"#,
+    r#"{"verticalAlign":2}"#,
+    r#"{"borderConnect":true,"borderIgnoreMargin":true}"#,
+    r#"{"paraLevel":2}"#,
+    r#"{"headType":"Outline","paraLevel":1}"#,
+    r#"{"tabAutoLeft":true,"tabAutoRight":true}"#,
+];
+
+/// 문단 하나를 마구 고친다(본문 글·문단 나누기/합치기·글자/문단 모양).
 fn random_edit(core: &mut DocumentCore, rng: &mut Rng) {
     const BITS: [&str; 6] = ["a", "가", "😀", "\t", " ", "xyz"];
     let paras = &core.document.sections[0].paragraphs;
     let pi = rng.below(paras.len());
     let len = paras[pi].text.chars().count();
     let off = rng.below(len + 1);
-    let _ = match rng.below(6) {
+    let _ = match rng.below(8) {
+        6 if len > off => {
+            let end = off + 1 + rng.below(len - off);
+            let look = CHAR_LOOKS[rng.below(CHAR_LOOKS.len())];
+            core.apply_char_format_native(0, pi, off, end, look)
+        }
+        7 => core.apply_para_format_native(0, pi, PARA_LOOKS[rng.below(PARA_LOOKS.len())]),
         0 | 1 => core.insert_text_native(0, pi, off, BITS[rng.below(BITS.len())]),
         2 if len > off => {
             let n = 1 + rng.below((len - off).min(3));
@@ -124,7 +177,7 @@ impl Server {
             ..e.clone()
         };
         let r = s.sc.receive(&e).unwrap();
-        apply_remote(&mut s.st, &mut s.core, &r.local, &RawIds)
+        apply_remote(&mut s.st, &mut s.core, &r.local)
             .unwrap_or_else(|err| panic!("rev {} 반영: {err}", e.rev));
         let again = s.capture();
         assert!(again.is_empty(), "반영 뒤 문서가 상태와 다르다: {again:?}");
@@ -174,11 +227,11 @@ fn run(seed: u64, sites: usize, steps: usize) {
             shape(&all[0].core),
             "seed {seed}: 문서 글이 모이지 않았다"
         );
-        // 서식 번호를 그대로 싣는 동안은 서식표가 쪽마다 같아야 한다(어긋나면 조용히 다른 모양이 된다).
+        // 서식 번호는 쪽마다 달라도 글자·문단마다 해석된 모양 내용은 같아야 한다.
         assert_eq!(
-            char_shapes(&s.core),
-            char_shapes(&all[0].core),
-            "seed {seed}: 서식표가 갈라졌다"
+            looks(&s.core),
+            looks(&all[0].core),
+            "seed {seed}: 모양 내용이 갈렸다"
         );
     }
     for s in &mut all {
@@ -195,7 +248,7 @@ fn exported_matches_state(s: &mut Site, seed: u64) {
     let again =
         DocumentCore::from_bytes(&bytes).unwrap_or_else(|e| panic!("seed {seed}: 다시 열기 {e}"));
     let mut st = s.st.clone();
-    let ops = capture(&mut st, &again, &RawIds, &mut Counter(9_000_000_000)).unwrap();
+    let ops = capture(&mut st, &again, &mut Counter(9_000_000_000)).unwrap();
     assert!(
         ops.is_empty(),
         "seed {seed}: 저장본이 상태와 다르다 {ops:?}"
@@ -225,7 +278,7 @@ fn a_remote_edit_lands_in_the_other_document() {
         .unwrap();
     let ops = b.capture();
     assert!(!ops.is_empty());
-    apply_remote(&mut a.st, &mut a.core, &ops, &RawIds).unwrap();
+    apply_remote(&mut a.st, &mut a.core, &ops).unwrap();
     assert_eq!(shape(&a.core), shape(&b.core));
     assert!(
         a.capture().is_empty(),
@@ -247,7 +300,7 @@ fn deleting_everything_keeps_the_section_paragraph() {
         .count();
     b.core.delete_text_native(0, 0, 0, n).unwrap();
     let ops = b.capture();
-    apply_remote(&mut a.st, &mut a.core, &ops, &RawIds).unwrap();
+    apply_remote(&mut a.st, &mut a.core, &ops).unwrap();
     assert_eq!(shape(&a.core), shape(&b.core));
     assert!(a.core.document.sections[0].paragraphs[0]
         .controls
@@ -264,7 +317,7 @@ fn a_footnote_moves_with_a_remote_split_and_keeps_its_place() {
     b.core.split_paragraph_native(0, 0, 1, None).unwrap();
     b.core.insert_text_native(0, 1, 1, "끼").unwrap();
     let ops = b.capture();
-    apply_remote(&mut a.st, &mut a.core, &ops, &RawIds).unwrap();
+    apply_remote(&mut a.st, &mut a.core, &ops).unwrap();
     assert_eq!(shape(&a.core), shape(&b.core));
     assert!(a.capture().is_empty());
     let (pa, pb) = (
@@ -297,4 +350,81 @@ fn three_sites_converge_under_random_edits() {
     for seed in 100..=120 {
         run(seed, 3, 150);
     }
+}
+
+/// 문단마다 (글자마다 해석된 글자 모양, 문단 모양). 번호가 아니라 내용으로 견준다.
+fn looks(core: &DocumentCore) -> Vec<(Vec<Value>, Value)> {
+    // 내용 열쇠의 값(다른 표 참조도 열쇠로 바뀐 것)으로 비교한다: 번호는 쪽마다 달라도 된다.
+    let keys = Keys::new(&core.document);
+    let val = |t, i: usize| keys.entry(t, i).map(|e| e.1).unwrap_or(Value::Null);
+    core.document.sections[0]
+        .paragraphs
+        .iter()
+        .map(|p| {
+            let n = p.text.chars().count();
+            let cs = (0..=n)
+                .map(|i| val(Tbl::Char, p.char_shape_id_at(i).unwrap_or(0) as usize))
+                .collect();
+            (cs, val(Tbl::Para, p.para_shape_id as usize))
+        })
+        .collect()
+}
+
+/// 서식 옵션마다: 다른 쪽에 같은 모양으로 가고, 저장했다 다시 열어도 열쇠가 같다(저장할 때 다시 짜는
+/// 필드가 열쇠에 섞이지 않는다).
+#[test]
+fn every_format_option_travels_and_survives_saving() {
+    for (i, look) in CHAR_LOOKS.iter().chain(PARA_LOOKS).enumerate() {
+        let mut all = [Site::new(0), Site::new(1)];
+        let mut server = Server { log: Vec::new() };
+        let r = if i < CHAR_LOOKS.len() {
+            all[0].core.apply_char_format_native(0, 0, 0, 2, look)
+        } else {
+            all[0].core.apply_para_format_native(0, 0, look)
+        };
+        r.unwrap_or_else(|e| panic!("{look}: {e:?}"));
+        let ops = all[0].capture();
+        all[0].sc.local_edit(ops);
+        server.send(0, &mut all[0]);
+        for (c, s) in all.iter_mut().enumerate() {
+            while server.deliver(c, s) {}
+        }
+        assert_eq!(looks(&all[0].core), looks(&all[1].core), "{look}");
+        for s in &mut all {
+            exported_matches_state(s, i as u64);
+        }
+    }
+}
+
+/// 두 쪽이 동시에 새 글자 모양을 만들면 둘 다 같은 번호에 생긴다. 내용 열쇠로 실어야 서로의 모양이
+/// 제 모양으로 보인다.
+#[test]
+fn new_shapes_made_at_once_both_survive() {
+    let mut all = [Site::new(0), Site::new(1)];
+    let mut server = Server { log: Vec::new() };
+    all[0]
+        .core
+        .apply_char_format_native(0, 0, 0, 2, r#"{"italic":true}"#)
+        .unwrap();
+    all[1]
+        .core
+        .apply_char_format_native(0, 1, 0, 2, r#"{"underline":true}"#)
+        .unwrap();
+    for (c, s) in all.iter_mut().enumerate() {
+        let ops = s.capture();
+        s.sc.local_edit(ops);
+        server.send(c, s);
+    }
+    for (c, s) in all.iter_mut().enumerate() {
+        while server.deliver(c, s) {}
+    }
+    assert_eq!(all[0].st.canon(), all[1].st.canon());
+    assert_eq!(
+        looks(&all[0].core),
+        looks(&all[1].core),
+        "모양 내용이 갈렸다"
+    );
+    let l = looks(&all[0].core);
+    assert!(l[0].0[0]["italic"] == true && l[0].0[0]["underline_type"] == "None");
+    assert!(l[1].0[0]["italic"] == false && l[1].0[0]["underline_type"] != "None");
 }

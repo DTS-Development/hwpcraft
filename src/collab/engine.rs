@@ -1,17 +1,22 @@
 //! 문서 <-> 동시 편집 상태: 처음 상태 만들기, 내 편집을 op로 뽑기(상태와 문서의 차분), 원격 op 반영.
 //!
-//! 지금은 구역 본문 스토리(`s:<구역 id>`)만 다룬다. 표·개체 안 글·구역 정보는 다음 단계에서 붙인다.
+//! 지금은 구역 본문 스토리(`s:<구역 id>`)와 서식표(내용 열쇠 `k:`·스타일 `sty:`)를 다룬다.
+//! 표·개체 안 글·구역 정보는 다음 단계에서 붙인다.
 
 use craft_collab_ot::core::Doc;
+use craft_collab_ot::reg::RegOp;
 use craft_collab_ot::seq::SeqOp;
 use craft_collab_ot::text::{Delta, Insert, Op};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
+use super::formats::{ensure_key, intern, sync_styles, Keys, Tbl, STY_PREFIX};
 use super::reconcile::{reconcile, Changed};
 use super::state::{text_op, HwpDoc, HwpOp, IdGen, KeyedSeq};
-use super::story::{paras_to_delta, Formats};
+use super::story::{paras_to_delta, K_CHAR, K_PARA};
 use crate::document_core::DocumentCore;
 use crate::model::control::Control;
+use crate::model::document::Document;
 
 /// 구역 목록 키.
 pub const SECS: &str = "secs";
@@ -21,12 +26,10 @@ pub fn body_key(sec_id: u64) -> String {
 }
 
 /// 문서의 처음 상태. 구역·개체 id는 `ids`에서 문서 순서로 받는다(같은 문서·같은 `ids`면 어느 쪽이 열어도 같다).
-pub fn open_state(
-    core: &DocumentCore,
-    fmt: &dyn Formats,
-    ids: &mut dyn IdGen,
-) -> Result<HwpDoc, String> {
+pub fn open_state(core: &DocumentCore, ids: &mut dyn IdGen) -> Result<HwpDoc, String> {
     let mut st = HwpDoc::default();
+    let keys = Keys::new(&core.document);
+    let fmt = &keys;
     for (i, sec) in core.document.sections.iter().enumerate() {
         let sid = ids.next_id().ok_or("id가 모자란다")?;
         st.apply(&HwpOp::Seq(KeyedSeq {
@@ -51,7 +54,79 @@ pub fn open_state(
         st.apply(&text_op(&body_key(sid), d))
             .map_err(|e| e.to_string())?;
     }
+    // 서식표 항목은 쓰이지 않는 것까지 모두 싣는다: 나중에 들어온 사람도 같은 파일에서 같은 열쇠를
+    // 얻고, 옛 모양을 되살리는 op(되돌리기)도 받는 쪽에서 풀 수 있다.
+    let info = &core.document.doc_info;
+    let mut tables = vec![
+        Tbl::Border,
+        Tbl::Tab,
+        Tbl::Char,
+        Tbl::Numbering,
+        Tbl::Bullet,
+        Tbl::Para,
+    ];
+    tables.extend((0..info.font_faces.len()).map(Tbl::Font));
+    let mut sets = Vec::new();
+    for t in tables {
+        let n = match t {
+            Tbl::Font(s) => info.font_faces[s].len(),
+            Tbl::Border => info.border_fills.len(),
+            Tbl::Tab => info.tab_defs.len(),
+            Tbl::Char => info.char_shapes.len(),
+            Tbl::Numbering => info.numberings.len(),
+            Tbl::Bullet => info.bullets.len(),
+            Tbl::Para => info.para_shapes.len(),
+        };
+        for i in 0..n {
+            if let Some(k) = keys.key(t, i) {
+                ensure_key(&st.reg, &keys, &k, &mut sets)?;
+            }
+        }
+    }
+    style_sets(&st, &keys, &mut sets)?;
+    for (k, v) in sets {
+        st.apply(&HwpOp::Reg(RegOp::set(k, v)))
+            .map_err(|e| e.to_string())?;
+    }
     Ok(st)
+}
+
+/// 문서 스타일 중 상태와 다른 것의 `sty:` set(과 그 모양 열쇠)을 `out`에 쌓는다. 스타일을 지우는 일은
+/// 싣지 않는다(문단이 가리키는 이름이 사라지지 않게).
+fn style_sets(st: &HwpDoc, keys: &Keys, out: &mut Vec<(String, Value)>) -> Result<(), String> {
+    for (i, name) in keys.style_names().into_iter().enumerate() {
+        let v = keys.style_value(i);
+        let rk = format!("{STY_PREFIX}{name}");
+        if st.reg.0.get(&rk) == Some(&v) {
+            continue;
+        }
+        for f in ["para_shape_id", "char_shape_id"] {
+            if let Some(k) = v.get(f).and_then(Value::as_str) {
+                ensure_key(&st.reg, keys, k, out)?;
+            }
+        }
+        out.push((rk, v));
+    }
+    Ok(())
+}
+
+/// 스토리 변경이 쓰는 서식 열쇠(글자·문단 모양).
+fn used_keys(d: &Delta) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for op in d.ops() {
+        let attrs = match op {
+            Op::Insert { attrs, .. } | Op::Retain { attrs, .. } => attrs.as_ref(),
+            _ => None,
+        };
+        for a in attrs.into_iter() {
+            for k in [K_CHAR, K_PARA] {
+                if let Some(Value::String(s)) = a.get(k) {
+                    out.insert(s.clone());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// 개체 id를 지운(`{"o":0,"k":종류}`) 스토리. 차분은 이 꼴끼리 내고, 새로 생긴 개체에만 id를 준다.
@@ -139,14 +214,18 @@ fn story_change(old: &Delta, now: &Delta) -> Delta {
 pub fn capture(
     st: &mut HwpDoc,
     core: &DocumentCore,
-    fmt: &dyn Formats,
     ids: &mut dyn IdGen,
 ) -> Result<Vec<HwpOp>, String> {
     let secs = st.seq_ids(SECS);
     if secs.len() != core.document.sections.len() {
         return Err("구역 수 변경은 아직 동시 편집에 싣지 못한다".into());
     }
-    let mut out = Vec::new();
+    let keys = Keys::new(&core.document);
+    let fmt = &keys;
+    // 서식 열쇠·스타일 set은 그것을 쓰는 글 op보다 앞에 낸다(받는 쪽이 글을 맞출 때 값이 있어야 한다).
+    let mut sets = Vec::new();
+    style_sets(st, &keys, &mut sets)?;
+    let mut texts = Vec::new();
     for (sec, sid) in core.document.sections.iter().zip(secs) {
         let key = body_key(sid);
         let now = paras_to_delta(&sec.paragraphs, fmt, &mut |_, _, _| 0);
@@ -158,21 +237,34 @@ pub fn capture(
         {
             continue;
         }
-        let op = text_op(&key, assign_ids(&change, ids)?);
-        st.apply(&op).map_err(|e| e.to_string())?;
-        out.push(op);
+        for k in used_keys(&change) {
+            ensure_key(&st.reg, &keys, &k, &mut sets)?;
+        }
+        texts.push(text_op(&key, assign_ids(&change, ids)?));
+    }
+    let mut out: Vec<HwpOp> = sets
+        .into_iter()
+        .map(|(k, v)| HwpOp::Reg(RegOp::set(k, v)))
+        .collect();
+    out.extend(texts);
+    for op in &out {
+        st.apply(op).map_err(|e| e.to_string())?;
     }
     Ok(out)
 }
 
 /// 원격 op(이미 내 미확정 편집 뒤로 변환된 것)를 상태와 문서에 반영한다.
-pub fn apply_remote(
-    st: &mut HwpDoc,
-    core: &mut DocumentCore,
-    ops: &[HwpOp],
-    fmt: &dyn Formats,
-) -> Result<(), String> {
+pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> Result<(), String> {
     for op in ops {
+        if let HwpOp::Reg(r) = op {
+            if r.key.starts_with(STY_PREFIX) {
+                st.apply(op).map_err(|e| e.to_string())?;
+                if sync_styles(&mut core.document, &st.reg)? {
+                    core.rebuild_resolved_styles();
+                }
+                continue;
+            }
+        }
         let target = match op {
             HwpOp::Text(t) => st
                 .seq_ids(SECS)
@@ -188,9 +280,50 @@ pub fn apply_remote(
         let before = st.story(&key);
         st.apply(op).map_err(|e| e.to_string())?;
         let after = st.story(&key);
-        let paras = &mut core.document.sections[si].paragraphs;
-        let changed = reconcile(paras, &before, &after, fmt, &mut |_| None::<Control>)
-            .map_err(|e| e.to_string())?;
+        // 새 서식은 문단을 맞추기 전에 서식표에 넣고, 다시 흘리기 전에 해소한다. 열쇠 표는 한 번만
+        // 만들고, 넣은 것이 있을 때만 다시 만든다.
+        let mut interned = false;
+        let changed = loop {
+            // 서식표와 문단을 나눠 빌린다(열쇠 해석은 서식표, 맞추기는 문단).
+            let Document {
+                doc_info,
+                bin_data_content,
+                sections,
+                ..
+            } = &mut core.document;
+            let keys = Keys::of(doc_info, bin_data_content);
+            let missing: Vec<String> = used_keys(&after)
+                .into_iter()
+                .filter(|k| {
+                    let t = if k.starts_with("ps.") {
+                        Tbl::Para
+                    } else {
+                        Tbl::Char
+                    };
+                    keys.find(t, k).is_none()
+                })
+                .collect();
+            if missing.is_empty() {
+                break reconcile(
+                    &mut sections[si].paragraphs,
+                    &before,
+                    &after,
+                    &keys,
+                    &mut |_| None::<Control>,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if interned {
+                return Err(format!("서식 열쇠 {}를 넣었는데 찾지 못한다", missing[0]));
+            }
+            drop(keys);
+            let mut added = false;
+            for k in &missing {
+                intern(&mut core.document, &st.reg, k, 0, &mut added)?;
+            }
+            core.rebuild_resolved_styles();
+            interned = true;
+        };
         refresh(core, si, changed);
     }
     Ok(())

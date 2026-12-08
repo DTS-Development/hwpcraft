@@ -581,7 +581,7 @@ pub(crate) fn apply_v5024_strike_bits(
     }
 }
 
-fn parse_char_shape(data: &[u8]) -> Result<CharShape, DocInfoError> {
+pub(crate) fn parse_char_shape(data: &[u8]) -> Result<CharShape, DocInfoError> {
     let mut r = ByteReader::new(data);
 
     // 폰트 ID (7개 언어)
@@ -744,7 +744,7 @@ fn parse_tab_def(data: &[u8]) -> Result<TabDef, DocInfoError> {
     })
 }
 
-fn parse_para_shape(data: &[u8]) -> Result<ParaShape, DocInfoError> {
+pub(crate) fn parse_para_shape(data: &[u8]) -> Result<ParaShape, DocInfoError> {
     let mut r = ByteReader::new(data);
     let mut attr1 = r.read_u32().unwrap_or(0);
     let margin_left = r.read_i32().unwrap_or(0);
