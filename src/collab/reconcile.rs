@@ -287,7 +287,25 @@ fn insert_atoms(
                     None => make_obj(*id)
                         .ok_or_else(|| StoryError::Bad(format!("개체 {id}를 만들 수 없다")))?,
                 };
-                p.insert_control_at(sec_count + objs, cursor, ctrl, data);
+                // 자동 번호 바로 뒤 공백은 번호 자리표다(파서가 `0x0012`마다 공백 하나를 둔다). 공백을
+                // 먼저 두고 그 앞에 번호를 넣어 자리표 꼴로 바꾼다: 번호를 먼저 문단 끝에 넣으면 앞
+                // 공백이 자리표로 읽혀 자리가 어긋난다.
+                let number = matches!(ctrl, Control::AutoNumber(_))
+                    && matches!(atoms.get(i + 1), Some(Atom::Ch(' ', _)));
+                let mut at = cursor;
+                let space = number && i + 1 < to;
+                if space {
+                    let after_obj = i > 0 && matches!(atoms[i - 1], Atom::Obj(..));
+                    at = p.insert_text_at_caret(cursor, " ", after_obj);
+                    i += 1;
+                }
+                p.insert_control_at(sec_count + objs, at, ctrl, data);
+                if number {
+                    p.own_number_placeholder(at);
+                }
+                if space {
+                    cursor = at + 1;
+                }
                 objs += 1;
             }
             Atom::End(_) => {}

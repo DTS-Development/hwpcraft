@@ -2762,6 +2762,35 @@ impl Paragraph {
         Ok(self_text_len)
     }
 
+    /// 방금 `at` 글자 앞에 넣은 자동 번호의 슬롯을 그 글자(공백)를 자리표로 쓰는 꼴로 바꾼다 —
+    /// 파서가 `0x0012` 를 읽어 만드는 꼴(자리표 한 글자, 다음 글자는 8칸 뒤). 번호 컨트롤과 공백을
+    /// 따로 넣으면 번호 슬롯 8칸 뒤에 공백이 붙는데, 저장하면 컨트롤 뒤에 공백이 그대로 나가고 다시
+    /// 열 때 파서가 자리표를 하나 더 만들어 공백이 하나 는다.
+    ///
+    /// 호출자가 슬롯이 `at` 글자 바로 앞 8칸임을 안다(그 자리에 번호를 넣은 직후). 글자가 공백이
+    /// 아니거나 앞 갭에 8칸이 없으면 그대로 둔다.
+    pub(crate) fn own_number_placeholder(&mut self, at: usize) {
+        let chars: Vec<char> = self.text.chars().collect();
+        if self.char_offsets.len() != chars.len() || chars.get(at) != Some(&' ') {
+            return;
+        }
+        let prev_end = at
+            .checked_sub(1)
+            .map_or(0, |i| self.char_offsets[i] + Self::char_stream_len(chars[i]));
+        if self.char_offsets[at] < prev_end + CTRL_CHAR_CODE_UNITS {
+            return;
+        }
+        let slot = self.char_offsets[at] - CTRL_CHAR_CODE_UNITS;
+        // 번호 슬롯 8칸을 걷어 공백을 슬롯 자리로 당기고, 공백 뒤에 7칸을 다시 둔다.
+        const EXTRA: u32 = CTRL_CHAR_CODE_UNITS - 1;
+        self.remove_stream_slot(slot, false);
+        for offset in &mut self.char_offsets[at + 1..] {
+            *offset += EXTRA;
+        }
+        self.shift_position_metadata_for_stream_insertion(slot + 1, EXTRA);
+        self.char_count -= 1;
+    }
+
     /// `controls[ci]` 가 갭의 슬롯 대신 `at` 번째 글자 자체를 차지하는가.
     ///
     /// 자동 번호의 공백 자리표시자와 HWP3 개체 표식(`U+FFFC`)은 글자 하나가 8유닛을 쓴다.

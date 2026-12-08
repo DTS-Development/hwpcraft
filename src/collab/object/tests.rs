@@ -136,7 +136,18 @@ fn body_objects(core: &DocumentCore) -> Vec<(&'static str, Value)> {
     let keys = Keys::new(&core.document);
     story_objects(core)
         .iter()
-        .map(|(c, d)| (ctrl_kind(c), obj_value(c, d.as_deref(), &keys).0))
+        .map(|(c, d)| {
+            // 표 칸 문단의 줄 배치는 조판 결과다(만든 쪽은 아직 짜지 않은 기본값, 받은 쪽은 짠 값).
+            let mut c = c.clone();
+            if let Control::Table(t) = &mut c {
+                for cell in &mut t.cells {
+                    for p in &mut cell.paragraphs {
+                        p.line_segs.clear();
+                    }
+                }
+            }
+            (ctrl_kind(&c), obj_value(&c, d.as_deref(), &keys).0)
+        })
         .collect()
 }
 
@@ -335,7 +346,40 @@ fn object_edit(core: &mut DocumentCore, rng: &mut Rng) {
         .map(|p| !p.controls.iter().any(|c| matches!(c, Control::Ruby(_) | Control::CharOverlap(_))))
         .collect();
     let plain = |pi: usize| plain_paras[pi];
-    let _ = match (rng.below(11), target) {
+    // 그릇 글: 각주(번호 자리표 뒤), 글상자, 머리말.
+    let note = paras.iter().enumerate().find_map(|(pi, p)| {
+        p.controls.iter().enumerate().find_map(|(ci, c)| match c {
+            Control::Footnote(n) => Some((pi, ci, n.paragraphs[0].text.chars().count())),
+            _ => None,
+        })
+    });
+    let tb = paras.iter().enumerate().find_map(|(pi, p)| {
+        p.controls.iter().enumerate().find_map(|(ci, c)| match c {
+            Control::Shape(s) => s
+                .drawing()
+                .and_then(|d| d.text_box.as_ref())
+                .map(|t| (pi, ci, t.paragraphs[0].text.chars().count())),
+            _ => None,
+        })
+    });
+    let word = ["가", "x", " "][rng.below(3)];
+    let at = |len: usize, rng: &mut Rng| 1 + rng.below(len.max(1));
+    let _ = match (rng.below(14), target) {
+        (11, _) if note.is_some() => {
+            let (pi, ci, len) = note.unwrap();
+            let off = at(len, rng);
+            if rng.below(3) == 0 && len > off {
+                core.delete_text_in_footnote_native(0, pi, ci, 0, off, 1)
+            } else {
+                core.insert_text_in_footnote_native(0, pi, ci, 0, off, word)
+            }
+        }
+        (12, _) if tb.is_some() => {
+            let (pi, ci, len) = tb.unwrap();
+            let off = rng.below(len + 1);
+            core.insert_text_in_cell_by_path(0, pi, &[(ci, 0, 0)], off, word)
+        }
+        (13, _) => core.insert_text_in_header_footer_native(0, true, 0, 0, 0, word),
         (0, _) => core.insert_text_native(0, pi, off, ["가", "x", " "][rng.below(3)]),
         (1, _) if len > off => core.delete_text_native(0, pi, off, 1 + rng.below((len - off).min(3))),
         (2, _) => core
@@ -395,4 +439,160 @@ fn object_fuzz_two_sites() {
 #[test]
 fn object_fuzz_three_sites() {
     object_fuzz(100..120, 3, 80);
+}
+
+/// 개체 그릇(각주·글상자·머리말/꼬리말·캡션) 글자. 문서 순서.
+fn container_texts(core: &DocumentCore) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for p in &core.document.sections[0].paragraphs {
+        for c in &p.controls {
+            let kind = ctrl_kind(c);
+            let mut c = c.clone();
+            for (name, paras) in crate::collab::object::containers(&mut c) {
+                let t: Vec<&str> = paras.iter().map(|p| p.text.as_str()).collect();
+                out.push((format!("{kind}:{name}"), t.join("\n")));
+            }
+        }
+    }
+    out
+}
+
+fn container_text(core: &DocumentCore, at: &str) -> String {
+    container_texts(core)
+        .into_iter()
+        .find(|(k, _)| k == at)
+        .unwrap_or_else(|| panic!("{at} 그릇이 없다"))
+        .1
+}
+
+/// 본문 첫 글상자 (문단, controls 색인).
+fn textbox(core: &DocumentCore) -> (usize, usize) {
+    for (pi, p) in core.document.sections[0].paragraphs.iter().enumerate() {
+        for (ci, c) in p.controls.iter().enumerate() {
+            if let Control::Shape(s) = c {
+                if s.drawing().is_some_and(|d| d.text_box.is_some()) {
+                    return (pi, ci);
+                }
+            }
+        }
+    }
+    panic!("글상자가 없다");
+}
+
+/// 같은 각주·글상자·머리말에 두 쪽이 동시에 쓴 글은 둘 다 남는다(그릇 글은 그릇마다 스토리다).
+#[test]
+fn concurrent_container_text_edits_both_survive() {
+    fn edit(c: &mut DocumentCore, s: &str) {
+        let (fpi, fci) = find(c, "fn");
+        c.insert_text_in_footnote_native(0, fpi, fci, 0, 2, s).unwrap();
+        let (tpi, tci) = textbox(c);
+        c.insert_text_in_cell_by_path(0, tpi, &[(tci, 0, 0)], 0, s).unwrap();
+        c.insert_text_in_header_footer_native(0, true, 0, 0, 0, s).unwrap();
+    }
+    let (a, b) = exchange(&[|c| edit(c, "가")], &[|c| edit(c, "나")]);
+    for (k, _) in [("fn:fn", 0), ("shape:tb", 0), ("head:hf", 0)] {
+        let t = container_text(&a.core, k);
+        assert!(t.contains('가') && t.contains('나'), "{k}: {t:?}");
+        assert_eq!(t, container_text(&b.core, k), "{k}");
+    }
+}
+
+/// 한쪽이 각주 글을 고치는 사이 다른 쪽이 그 각주를 지워도 모인다(각주는 지워진 채).
+#[test]
+fn container_edit_against_owner_delete_converges() {
+    let (a, b) = exchange(
+        &[|c| {
+            let (pi, ci) = find(c, "fn");
+            c.insert_text_in_footnote_native(0, pi, ci, 0, 2, "고친 각주").unwrap();
+        }],
+        &[|c| {
+            let (pi, ci) = find(c, "fn");
+            c.delete_footnote_native(0, pi, ci).unwrap();
+        }],
+    );
+    for s in [&a, &b] {
+        assert!(!container_texts(&s.core).iter().any(|(k, _)| k == "fn:fn"));
+    }
+}
+
+/// 캡션 단 새 그림·표와 그 캡션 글이 다른 쪽에 그대로 온다.
+#[test]
+fn new_objects_with_captions_arrive_with_their_text() {
+    let (a, b) = exchange(
+        &[|c| {
+            c.create_table_native(0, 0, 1, 2, 2).unwrap();
+            let (pi, ci) = find(c, "tbl");
+            c.set_table_properties_native(0, pi, ci, r#"{"hasCaption":true}"#).unwrap();
+            c.insert_text_in_cell_native(0, pi, ci, 65534, 0, 0, "표 캡션 ").unwrap();
+            c.insert_picture_native(0, 0, 0, &[], &png(5), 2000, 2000, 2, 2, "png", "", None, None)
+                .unwrap();
+            let (pi, ci) = find(c, "pic");
+            c.set_picture_properties_native(0, pi, ci, r#"{"hasCaption":true}"#).unwrap();
+            c.insert_text_in_cell_by_path(0, pi, &[(ci, 0, 0)], 0, "그림 캡션 ").unwrap();
+        }],
+        &[],
+    );
+    let texts = container_texts(&b.core);
+    assert_eq!(texts, container_texts(&a.core));
+    for want in ["표 캡션", "그림 캡션"] {
+        assert!(texts.iter().any(|(_, t)| t.contains(want)), "{want}: {texts:?}");
+    }
+}
+
+/// 각주 든 문단을 한쪽이 나누는 사이 다른 쪽이 그 각주 글을 고쳐도 둘 다 남는다.
+#[test]
+fn footnote_text_survives_split_of_its_paragraph() {
+    let (a, b) = exchange(
+        &[|c| {
+            let (pi, _) = find(c, "fn");
+            c.split_paragraph_native(0, pi, 2, None).unwrap();
+        }],
+        &[|c| {
+            let (pi, ci) = find(c, "fn");
+            c.insert_text_in_footnote_native(0, pi, ci, 0, 2, "각주 글").unwrap();
+        }],
+    );
+    for s in [&a, &b] {
+        assert!(container_text(&s.core, "fn:fn").contains("각주 글"));
+    }
+}
+
+/// 개체 안 자동 번호(각주 번호·캡션 번호): (종류, number, assigned_number). 문서 순서.
+fn numbers(core: &DocumentCore) -> Vec<(String, u16, u16)> {
+    fn walk(paras: &[crate::model::paragraph::Paragraph], out: &mut Vec<(String, u16, u16)>) {
+        for p in paras {
+            for c in &p.controls {
+                if let Control::AutoNumber(a) = c {
+                    out.push((format!("{:?}", a.number_type), a.number, a.assigned_number));
+                }
+                let mut c = c.clone();
+                for (_, inner) in crate::collab::object::containers(&mut c) {
+                    walk(inner, out);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&core.document.sections[0].paragraphs, &mut out);
+    out
+}
+
+/// 두 쪽이 동시에 캡션 단 그림을 넣고 각주를 달아도 번호가 모이고, 새로 연 저장본의 번호와 같다.
+#[test]
+fn concurrent_captions_and_footnotes_number_alike() {
+    fn add(c: &mut DocumentCore) {
+        c.insert_picture_native(0, 0, 0, &[], &png(6), 2000, 2000, 2, 2, "png", "", None, None)
+            .unwrap();
+        let (pi, ci) = find(c, "pic");
+        c.set_picture_properties_native(0, pi, ci, r#"{"hasCaption":true}"#).unwrap();
+        c.insert_footnote_native(0, 0, 1).unwrap();
+    }
+    let (a, b) = exchange(&[add], &[add]);
+    let na = numbers(&a.core);
+    assert_eq!(na, numbers(&b.core));
+    // 저장본은 표시 번호(assigned)를 번호 칸에 쓴다: 다시 열어 매긴 표시 번호가 같아야 한다.
+    let shown = |n: Vec<(String, u16, u16)>| n.into_iter().map(|(k, _, s)| (k, s)).collect::<Vec<_>>();
+    let bytes = a.core.export_hwp_native().unwrap();
+    let again = DocumentCore::from_bytes(&bytes).unwrap();
+    assert_eq!(shown(na), shown(numbers(&again)), "저장본을 다시 연 번호와 다르다");
 }

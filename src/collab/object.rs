@@ -67,82 +67,104 @@ pub fn decode(bytes: &[u8]) -> Result<(Control, Option<Vec<u8>>), String> {
     Ok((c, data))
 }
 
-/// 개체가 가진 문단 그릇들: (개체 안 자리 이름, 문단 목록). 이름: `tb` 글상자, `cap` 캡션, `ocap` 차트·OLE
-/// 자체 캡션, `hf` 머리말·꼬리말, `fn` 각주·미주, `hc` 숨은 설명, `memo` 메모. 묶음 자식은 `g<i>.` 앞붙이.
-/// 표는 표 모듈이 다룬다(여기서는 빈 목록).
-pub fn containers(c: &mut Control) -> Vec<(String, &mut Vec<Paragraph>)> {
-    let mut out = Vec::new();
-    match c {
-        Control::Picture(p) => {
-            if let Some(cap) = p.caption.as_mut() {
-                out.push(("cap".to_string(), &mut cap.paragraphs));
-            }
-        }
-        Control::Shape(s) => shape_containers("", s, &mut out),
-        Control::Header(h) => out.push(("hf".into(), &mut h.paragraphs)),
-        Control::Footer(h) => out.push(("hf".into(), &mut h.paragraphs)),
-        Control::Footnote(n) => out.push(("fn".into(), &mut n.paragraphs)),
-        Control::Endnote(n) => out.push(("fn".into(), &mut n.paragraphs)),
-        Control::HiddenComment(h) => out.push(("hc".into(), &mut h.paragraphs)),
-        Control::Field(f) if !f.memo_paragraphs.is_empty() => {
-            out.push(("memo".into(), &mut f.memo_paragraphs))
-        }
-        _ => {}
-    }
-    out
+/// 개체 안 문단 그릇의 글 스토리 열쇠 `x:<개체 id>:<그릇 이름>`(이름은 [`containers`]).
+pub fn inner_key(id: u64, name: &str) -> String {
+    format!("x:{id}:{name}")
 }
 
-fn drawing_containers<'a>(
-    at: &str,
-    d: &'a mut DrawingObjAttr,
-    out: &mut Vec<(String, &'a mut Vec<Paragraph>)>,
-) {
-    if let Some(tb) = d.text_box.as_mut() {
-        out.push((format!("{at}tb"), &mut tb.paragraphs));
-    }
-    if let Some(cap) = d.caption.as_mut() {
-        out.push((format!("{at}cap"), &mut cap.paragraphs));
-    }
+/// 개체 안 스토리 열쇠의 개체 id.
+pub fn inner_owner(key: &str) -> Option<u64> {
+    key.strip_prefix("x:")?.split(':').next()?.parse().ok()
 }
 
-fn shape_containers<'a>(
-    at: &str,
-    s: &'a mut ShapeObject,
-    out: &mut Vec<(String, &'a mut Vec<Paragraph>)>,
-) {
-    match s {
-        ShapeObject::Picture(p) => {
-            if let Some(cap) = p.caption.as_mut() {
-                out.push((format!("{at}cap"), &mut cap.paragraphs));
+/// 개체가 가진 문단 그릇들: (개체 안 자리 이름, 문단 목록). 이름: `tb` 글상자, `cap` 캡션(표·그림·도형),
+/// `ocap` 차트·OLE 자체 캡션, `hf` 머리말·꼬리말, `fn` 각주·미주, `hc` 숨은 설명, `memo` 메모. 묶음 자식은
+/// `g<i>.` 앞붙이. 표 칸은 표 모듈이 다룬다. 읽기용([`container_lists`])과 쓰기용을 한 정의로 만든다.
+macro_rules! container_walk {
+    ($top:ident, $shape:ident, $drawing:ident, $get_drawing:ident, $iter:ident $(, $m:tt)?) => {
+        pub fn $top(c: &$($m)? Control) -> Vec<(String, &$($m)? Vec<Paragraph>)> {
+            let mut out = Vec::new();
+            match c {
+                Control::Table(t) => {
+                    if let Some(cap) = &$($m)? t.caption {
+                        out.push(("cap".to_string(), &$($m)? cap.paragraphs));
+                    }
+                }
+                Control::Picture(p) => {
+                    if let Some(cap) = &$($m)? p.caption {
+                        out.push(("cap".to_string(), &$($m)? cap.paragraphs));
+                    }
+                }
+                Control::Shape(s) => $shape("", s, &mut out),
+                Control::Header(h) => out.push(("hf".into(), &$($m)? h.paragraphs)),
+                Control::Footer(h) => out.push(("hf".into(), &$($m)? h.paragraphs)),
+                Control::Footnote(n) => out.push(("fn".into(), &$($m)? n.paragraphs)),
+                Control::Endnote(n) => out.push(("fn".into(), &$($m)? n.paragraphs)),
+                Control::HiddenComment(h) => out.push(("hc".into(), &$($m)? h.paragraphs)),
+                Control::Field(f) if !f.memo_paragraphs.is_empty() => {
+                    out.push(("memo".into(), &$($m)? f.memo_paragraphs))
+                }
+                _ => {}
+            }
+            out
+        }
+
+        fn $drawing<'a>(
+            at: &str,
+            d: &'a $($m)? DrawingObjAttr,
+            out: &mut Vec<(String, &'a $($m)? Vec<Paragraph>)>,
+        ) {
+            if let Some(tb) = &$($m)? d.text_box {
+                out.push((format!("{at}tb"), &$($m)? tb.paragraphs));
+            }
+            if let Some(cap) = &$($m)? d.caption {
+                out.push((format!("{at}cap"), &$($m)? cap.paragraphs));
             }
         }
-        ShapeObject::Group(g) => {
-            for (i, child) in g.children.iter_mut().enumerate() {
-                shape_containers(&format!("{at}g{i}."), child, out);
-            }
-            if let Some(cap) = g.caption.as_mut() {
-                out.push((format!("{at}cap"), &mut cap.paragraphs));
+
+        fn $shape<'a>(
+            at: &str,
+            s: &'a $($m)? ShapeObject,
+            out: &mut Vec<(String, &'a $($m)? Vec<Paragraph>)>,
+        ) {
+            match s {
+                ShapeObject::Picture(p) => {
+                    if let Some(cap) = &$($m)? p.caption {
+                        out.push((format!("{at}cap"), &$($m)? cap.paragraphs));
+                    }
+                }
+                ShapeObject::Group(g) => {
+                    for (i, child) in g.children.$iter().enumerate() {
+                        $shape(&format!("{at}g{i}."), child, out);
+                    }
+                    if let Some(cap) = &$($m)? g.caption {
+                        out.push((format!("{at}cap"), &$($m)? cap.paragraphs));
+                    }
+                }
+                ShapeObject::Chart(c) => {
+                    $drawing(at, &$($m)? c.drawing, out);
+                    if let Some(cap) = &$($m)? c.caption {
+                        out.push((format!("{at}ocap"), &$($m)? cap.paragraphs));
+                    }
+                }
+                ShapeObject::Ole(o) => {
+                    $drawing(at, &$($m)? o.drawing, out);
+                    if let Some(cap) = &$($m)? o.caption {
+                        out.push((format!("{at}ocap"), &$($m)? cap.paragraphs));
+                    }
+                }
+                s => {
+                    if let Some(d) = s.$get_drawing() {
+                        $drawing(at, d, out);
+                    }
+                }
             }
         }
-        ShapeObject::Chart(c) => {
-            drawing_containers(at, &mut c.drawing, out);
-            if let Some(cap) = c.caption.as_mut() {
-                out.push((format!("{at}ocap"), &mut cap.paragraphs));
-            }
-        }
-        ShapeObject::Ole(o) => {
-            drawing_containers(at, &mut o.drawing, out);
-            if let Some(cap) = o.caption.as_mut() {
-                out.push((format!("{at}ocap"), &mut cap.paragraphs));
-            }
-        }
-        s => {
-            if let Some(d) = s.drawing_mut() {
-                drawing_containers(at, d, out);
-            }
-        }
-    }
+    };
 }
+
+container_walk!(containers, shape_containers, drawing_containers, drawing_mut, iter_mut, mut);
+container_walk!(container_lists, shape_lists, drawing_lists, drawing, iter);
 
 /// 개체 바로 안(문단 그릇 밖)의 그림 자료 참조를 차례대로 돈다.
 fn bin_refs(c: &mut Control, f: &mut dyn FnMut(&mut u16)) {
@@ -188,6 +210,12 @@ fn canonical(c: &Control) -> Control {
     match &mut c {
         Control::Footnote(n) => n.number = 0,
         Control::Endnote(n) => n.number = 0,
+        // 자동 번호(각주·미주·캡션·쪽 번호)의 번호는 문서 차례로 매기는 값이다: 받은 뒤 다시 매긴다
+        // (`assign_auto_numbers`, 각주·미주는 `refresh_footnote_numbers`·`refresh_endnote_numbers`).
+        Control::AutoNumber(a) => {
+            a.number = 0;
+            a.assigned_number = 0;
+        }
         // 레코드 밖(rhwp 보조 스트림)에 저장되고 글자 편집을 따라가는 값: 스토리 글자 속성 `lf`로 싣는다.
         Control::Field(f) => f.hyperlink_format = None,
         _ => {}
@@ -286,16 +314,19 @@ pub fn ensure_bin(
 }
 
 /// 받은 값으로 만든 새 개체 `new`에 옛 개체의 문단 그릇(같은 자리 이름)·각주 번호·링크 서식을 옮긴다.
-pub fn keep_inner(old: &mut Control, new: &mut Control) {
+/// 옛 개체에 없던 그릇(새 캡션 등)의 이름을 돌려준다: 그 글은 상태 스토리로 채워야 한다.
+pub fn keep_inner(old: &mut Control, new: &mut Control) -> Vec<String> {
     let number = match old {
         Control::Footnote(n) => Some(n.number),
         Control::Endnote(n) => Some(n.number),
         _ => None,
     };
     let mut olds: Vec<(String, &mut Vec<Paragraph>)> = containers(old);
+    let mut added = Vec::new();
     for (name, paras) in containers(new) {
-        if let Some((_, o)) = olds.iter_mut().find(|(n, _)| *n == name) {
-            std::mem::swap(paras, *o);
+        match olds.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, o)) => std::mem::swap(paras, *o),
+            None => added.push(name),
         }
     }
     match (new, number) {
@@ -308,6 +339,7 @@ pub fn keep_inner(old: &mut Control, new: &mut Control) {
         }
         _ => {}
     }
+    added
 }
 
 /// 상태의 개체 `id`(레지스터 `o:<id>`)로 새 개체를 만든다.

@@ -3,7 +3,8 @@
 //! 표는 스토리 안의 개체 embed(`{"o":표 id,"k":"tbl"}`)이고 속은 구조로 싣는다(통째 LWW 금지).
 //! - 행·열 목록 `rows:<표>`·`cols:<표>`(seq, 행·열 id). 칸 = (행 id, 열 id).
 //! - 칸 글 스토리 `c:<행>.<열>`(앵커 칸만), 칸 속성 레지스터 `c:<행>.<열>:<이름>`(이름마다 LWW).
-//! - 표 속성 레지스터 `t:<표>:<이름>`(`p` 값 묶음, `obj` 개체 공통 속성, `z` 영역).
+//! - 표 속성 레지스터 `t:<표>:<이름>`(`p` 값 묶음, `obj` 개체 공통 속성, `z` 영역, `cap` 캡션 모양).
+//!   캡션 글은 다른 개체 그릇처럼 스토리 `x:<표>:cap`.
 //!
 //! 병합은 앵커 칸의 `span`(행 수, 열 수)이라 동시 행·열 삽입·삭제에도 표는 늘 직사각형이다. 실제 배치는
 //! [`Layout::of`]가 정한다: 행 우선으로 돌며 아직 덮이지 않은 자리가 앵커가 되고, span은 표 밖이나 이미
@@ -18,16 +19,23 @@ use serde_json::{json, Value};
 
 use super::engine::{erase_ids, story_diff, used_keys};
 use super::formats::{ensure_key, Keys, Tbl};
-use super::object::{capture_object, make, story_bins};
+use super::object::{
+    capture_object, container_lists, containers, inner_key, make, story_bins,
+};
 use super::reconcile::reconcile;
 use super::state::{text_op, HwpDoc, HwpOp, IdGen, KeyedSeq};
 use super::story::{obj_ids, obj_kinds, obj_order, paras_to_delta};
 use crate::model::control::Control;
 use crate::model::paragraph::Paragraph;
 use crate::model::raw_provenance::record_digest;
+use crate::model::shape::Caption;
 use crate::model::table::{Cell, Table, TableZone};
-use crate::parser::control::parse_common_obj_attr;
-use crate::serializer::control::{cell_list_tail, table_ctrl_data, table_record_attr};
+use crate::parser::control::{parse_caption, parse_common_obj_attr};
+use crate::parser::record::Record;
+use crate::serializer::control::{
+    cell_list_tail, serialize_caption, table_ctrl_data, table_record_attr,
+};
+use crate::serializer::record_writer::write_records;
 use std::collections::{BTreeSet, HashMap};
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
@@ -126,7 +134,7 @@ pub fn set_cell_prop(c: &mut Cell, name: &str, v: &Value, bf_id: u16) -> Result<
 
 /// 표 속성 이름: `p` 값 묶음, `obj` 개체 공통 속성(저장본 CTRL_HEADER 자료), `z` 영역.
 /// `attr`·바깥 여백은 파서처럼 `obj`에서 나오므로 따로 싣지 않는다.
-pub const TABLE_PROPS: [&str; 3] = ["p", "obj", "z"];
+pub const TABLE_PROPS: [&str; 4] = ["p", "obj", "z", "cap"];
 
 pub fn table_prop(t: &Table, name: &str, keys: &Keys) -> Value {
     match name {
@@ -156,6 +164,19 @@ pub fn table_prop(t: &Table, name: &str, keys: &Keys) -> Value {
                 })
                 .collect(),
         ),
+        // 캡션 모양(LIST_HEADER 레코드, 문단은 빈 것 하나). 캡션이 없으면 null.
+        "cap" => match &t.caption {
+            None => Value::Null,
+            Some(c) => {
+                let c = Caption {
+                    paragraphs: vec![Paragraph::new_empty()],
+                    ..c.clone()
+                };
+                let mut records = Vec::new();
+                serialize_caption(&c, 0, &mut records);
+                json!({ "rec": B64.encode(write_records(&records)) })
+            }
+        },
         _ => Value::Null,
     }
 }
@@ -215,6 +236,23 @@ pub fn set_table_prop(
                     })
                 })
                 .collect::<Result<_, String>>()?;
+        }
+        "cap" => {
+            if v.is_null() {
+                t.caption = None;
+            } else {
+                let rec = B64
+                    .decode(v["rec"].as_str().unwrap_or_default())
+                    .map_err(|e| e.to_string())?;
+                let records = Record::read_all(&rec).map_err(|e| format!("캡션 레코드: {e:?}"))?;
+                let mut c = parse_caption(&records);
+                // 캡션 글은 스토리 `x:<표>:cap`이 맞춘다: 있던 문단은 그대로 둔다.
+                c.paragraphs = match t.caption.take() {
+                    Some(old) => old.paragraphs,
+                    None => vec![Paragraph::new_empty()],
+                };
+                t.caption = Some(c);
+            }
         }
         _ => return Err(format!("모르는 표 속성 {name}")),
     }
@@ -393,13 +431,46 @@ pub fn capture_tables(
         return Err("스토리 개체 수가 문서와 다르다".into());
     }
     for (id, (pi, ci)) in objs.into_iter().zip(order) {
-        match &paras[pi].controls[ci] {
+        let c = &paras[pi].controls[ci];
+        match c {
             Control::Table(t) => capture_table(st, t, id, keys, ids, sets, out)?,
             c => {
                 let data = paras[pi].ctrl_data_records.get(ci).cloned().flatten();
                 capture_object(st, c, data.as_deref(), id, keys, out);
             }
         }
+        // 개체 안 문단 그릇(글상자·캡션·각주 …)의 글은 그릇마다 스토리로.
+        for (name, list) in container_lists(c) {
+            capture_list(st, &inner_key(id, &name), list, keys, ids, sets, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// 문단 목록 하나(칸·개체 그릇)를 스토리 `key`로 잡는다. 상태에 없는 글은 빈 문단 하나로 본다.
+/// 달라졌으면 빈 글에서부터 싣는다. 안의 개체는 글 op보다 먼저 낸다.
+fn capture_list(
+    st: &HwpDoc,
+    key: &str,
+    paras: &[Paragraph],
+    keys: &Keys,
+    ids: &mut dyn IdGen,
+    sets: &mut Vec<(String, Value)>,
+    out: &mut Vec<HwpOp>,
+) -> Result<(), String> {
+    let (change, story) = match st.text.0.get(key) {
+        Some(old) => story_diff(old, paras, keys, ids)?,
+        None => match story_diff(&cell_story(st, key, keys), paras, keys, ids)? {
+            (None, story) => (None, story),
+            _ => story_diff(&Delta::new(), paras, keys, ids)?,
+        },
+    };
+    capture_tables(st, paras, &story, keys, ids, sets, out)?;
+    if let Some(change) = change {
+        for k in used_keys(&change) {
+            ensure_key(&st.reg, keys, &k, sets)?;
+        }
+        out.push(text_op(key, change));
     }
     Ok(())
 }
@@ -497,9 +568,6 @@ fn capture_table(
     sets: &mut Vec<(String, Value)>,
     out: &mut Vec<HwpOp>,
 ) -> Result<(), String> {
-    if t.caption.is_some() {
-        return Err("표 캡션은 아직 동기화하지 않는다".into());
-    }
     let lay = Layout::of(st, tid);
     let (nr, nc) = (t.row_count as usize, t.col_count as usize);
     // 행이나 열이 하나도 없는 상태는 문서에서 빈 칸 하나다(`Project::rebuild`): 그 칸이 그대로면
@@ -573,22 +641,7 @@ fn capture_table(
         else {
             return Err("칸 자리가 표 밖이다".into());
         };
-        let key = cell_key(rid, cid);
-        // 상태에 없는 칸 글은 빈 문단 하나로 본다. 달라졌으면 빈 글에서부터 싣는다.
-        let (change, story) = match st.text.0.get(&key) {
-            Some(old) => story_diff(old, &cell.paragraphs, keys, ids)?,
-            None => match story_diff(&cell_story(st, &key, keys), &cell.paragraphs, keys, ids)? {
-                (None, story) => (None, story),
-                _ => story_diff(&Delta::new(), &cell.paragraphs, keys, ids)?,
-            },
-        };
-        capture_tables(st, &cell.paragraphs, &story, keys, ids, sets, out)?;
-        if let Some(change) = change {
-            for k in used_keys(&change) {
-                ensure_key(&st.reg, keys, &k, sets)?;
-            }
-            out.push(text_op(&key, change));
-        }
+        capture_list(st, &cell_key(rid, cid), &cell.paragraphs, keys, ids, sets, out)?;
         // 이번 잡기의 행·열 목록으로 본 배치와 비긴다: 행·열을 넣거나 빼면 잘렸던 span이 다시
         // 펴질 수 있다. 새 행·열의 칸은 상태에 없던 칸이니 값을 다 적는다.
         let before = if lay.rows.contains(&rid) && lay.cols.contains(&cid) {
@@ -702,9 +755,7 @@ pub fn table_keys(st: &HwpDoc, tid: u64, keys: &Keys, out: &mut BTreeSet<String>
         out.extend(used_keys(&story));
         story_bins(st, &story, out);
         for (id, kind) in obj_kinds(&story) {
-            if kind == "tbl" {
-                table_keys(st, id, keys, out);
-            }
+            obj_keys(st, id, &kind, keys, out);
         }
         for name in CELL_PROPS {
             prop_keys(&lay.prop(st, a, name, keys), &mut ks);
@@ -716,6 +767,21 @@ pub fn table_keys(st: &HwpDoc, tid: u64, keys: &Keys, out: &mut BTreeSet<String>
         }
     }
     out.extend(ks);
+}
+
+/// 개체 하나(표면 표 속까지, 그릇 글과 그 안 개체까지)를 문서에 풀 때 필요한 서식·그림 자료 열쇠.
+pub fn obj_keys(st: &HwpDoc, id: u64, kind: &str, keys: &Keys, out: &mut BTreeSet<String>) {
+    if kind == "tbl" {
+        table_keys(st, id, keys, out);
+    }
+    let pre = format!("x:{id}:");
+    for (_, d) in st.text.0.range(pre.clone()..).take_while(|(k, _)| k.starts_with(&pre)) {
+        out.extend(used_keys(d));
+        story_bins(st, d, out);
+        for (cid, ck) in obj_kinds(d) {
+            obj_keys(st, cid, &ck, keys, out);
+        }
+    }
 }
 
 /// 테두리/배경 참조 값 -> 이 문서 번호(1부터, 0 = 없음).
@@ -738,19 +804,42 @@ pub struct Project<'a> {
     pub old_story: &'a HashMap<String, Option<Delta>>,
     /// 새로 만든 표(칸 문단을 다시 흘려야 한다).
     pub fresh: Vec<u64>,
+    /// 새로 만든 표 밖 개체(그릇 문단을 다시 흘려야 한다).
+    pub made: Vec<u64>,
+    /// 받으며 새로 생긴 빈 그릇의 스토리 열쇠(새 캡션 등): 상태 글로 채운다.
+    pub added: BTreeSet<String>,
 }
 
 impl Project<'_> {
     /// 상태로 새 표를 만든다(원격이 넣은 표 embed).
-    pub fn new_table(&mut self, tid: u64) -> Result<Table, String> {
+    fn new_table(&mut self, tid: u64) -> Result<Table, String> {
         let mut t = Table::default();
         self.rebuild(&mut t, tid)?;
         self.fresh.push(tid);
         Ok(t)
     }
 
-    /// 칸 문단 `paras`(지금 `before` 모습)를 `after`에 맞춘다. 새 속 표는 상태로 만든다.
-    fn cell_paras(
+    /// 상태로 새 개체를 만든다(원격이 넣은 embed): 값·표 속에 더해 그릇 글도 상태로 채운다.
+    pub fn make_obj(&mut self, id: u64, kind: &str) -> Result<(Control, Option<Vec<u8>>), String> {
+        let (mut c, data) = if kind == "tbl" {
+            (Control::Table(Box::new(self.new_table(id)?)), None)
+        } else {
+            let made = make(self.st, id, self.keys)?;
+            self.made.push(id);
+            made
+        };
+        for (name, paras) in containers(&mut c) {
+            let key = inner_key(id, &name);
+            self.added.remove(&key);
+            let before = paras_to_delta(paras, self.keys, &mut |_, _, _| 0);
+            let after = cell_story(self.st, &key, self.keys);
+            self.cell_paras(paras, &before, &after)?;
+        }
+        Ok((c, data))
+    }
+
+    /// 칸·그릇 문단 `paras`(지금 `before` 모습)를 `after`에 맞춘다. 새 개체는 상태로 만든다.
+    pub fn cell_paras(
         &mut self,
         paras: &mut Vec<Paragraph>,
         before: &Delta,
@@ -763,13 +852,8 @@ impl Project<'_> {
         let keys = self.keys;
         let mut err = None;
         let r = reconcile(paras, before, after, keys, &mut |id| {
-            let made = if kinds.get(&id).map(String::as_str) == Some("tbl") {
-                self.new_table(id)
-                    .map(|t| (Control::Table(Box::new(t)), None))
-            } else {
-                make(self.st, id, keys)
-            };
-            made.map_err(|e| err = Some(e)).ok()
+            let kind = kinds.get(&id).map_or("", String::as_str);
+            self.make_obj(id, kind).map_err(|e| err = Some(e)).ok()
         });
         match (r, err) {
             (_, Some(e)) => Err(e),
@@ -838,10 +922,15 @@ impl Project<'_> {
             t.col_count = lay.cols.len() as u16;
         }
         t.cells = cells;
+        let had_cap = t.caption.is_some();
         for name in TABLE_PROPS {
             if let Some(v) = st.reg.0.get(&table_reg(tid, name)) {
                 set_table_prop(t, name, v, &mut |v| bf_id(v, keys))?;
             }
+        }
+        if !had_cap && t.caption.is_some() {
+            // 새 캡션은 빈 문단으로 생겼다: 그릇 글을 상태로 채운다.
+            self.added.insert(inner_key(tid, "cap"));
         }
         // `Table::insert_row` 끝과 같은 정리.
         t.rebuild_row_sizes();

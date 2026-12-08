@@ -1,7 +1,7 @@
 //! 문서 <-> 동시 편집 상태: 처음 상태 만들기, 내 편집을 op로 뽑기(상태와 문서의 차분), 원격 op 반영.
 //!
-//! 지금은 구역 본문 스토리(`s:<구역 id>`)와 서식표(내용 열쇠 `k:`·스타일 `sty:`)를 다룬다.
-//! 표·개체 안 글·구역 정보는 다음 단계에서 붙인다.
+//! 구역 본문 스토리(`s:<구역 id>`), 서식표(내용 열쇠 `k:`·스타일 `sty:`), 표 속(`table`), 표 밖 개체
+//! 값(`o:`)과 개체 안 문단 그릇 스토리(`x:<개체>:<그릇>`)를 다룬다. 구역 정보는 다음 단계에서 붙인다.
 
 use craft_collab_ot::core::Doc;
 use craft_collab_ot::reg::RegOp;
@@ -11,11 +11,15 @@ use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 
 use super::formats::{ensure_key, intern, sync_styles, Keys, Tbl, STY_PREFIX};
-use super::object::{ensure_bin, from_value, keep_inner, obj_value, story_bins, value_bins};
+use super::object::{
+    containers, ensure_bin, from_value, inner_key, inner_owner, keep_inner, obj_value, story_bins,
+};
 use super::reconcile::{reconcile, Changed};
 use super::state::{text_op, HwpDoc, HwpOp, IdGen, KeyedSeq};
 use super::story::{obj_ids, obj_kinds, obj_order, paras_to_delta, K_CHAR, K_PARA};
-use super::table::{capture_tables, cell_key, cell_story, table_keys, table_of, Layout, Project};
+use super::table::{
+    capture_tables, cell_key, cell_story, obj_keys, table_keys, table_of, Layout, Project,
+};
 use crate::document_core::DocumentCore;
 use crate::model::control::Control;
 use crate::model::document::Document;
@@ -314,13 +318,15 @@ pub fn capture(
 
 /// 원격 op(이미 내 미확정 편집 뒤로 변환된 것)를 상태와 문서에 반영한다.
 ///
-/// 본문 글 op는 바로 문단에 맞춘다. 표 속 op(행·열 목록, 칸 글·속성, 표 속성)는 상태에만 먼저 반영하고,
-/// 받기 전 배치와 칸 글을 기억해 두었다가 끝에 바뀐 표마다 한 번 맞춘다.
+/// 본문 글 op는 바로 문단에 맞춘다. 표 속 op(행·열 목록, 칸 글·속성, 표 속성)와 개체 그릇 글 op는 상태에만
+/// 먼저 반영하고, 받기 전 배치와 글을 기억해 두었다가 끝에 바뀐 표·그릇마다 한 번 맞춘다.
 pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> Result<(), String> {
     let mut touched = BTreeSet::new();
     let mut old_lay = HashMap::new();
     let mut old_story = HashMap::new();
     let mut fresh = Vec::new();
+    let mut made = Vec::new();
+    let mut inner = BTreeSet::new();
     let mut objs = BTreeSet::new();
     let mut notes = false;
     for op in ops {
@@ -350,15 +356,20 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
                 HwpOp::Reg(r) => &r.key,
                 HwpOp::Seq(s) => &s.key,
             };
-            if let Some(tid) = table_of(st, key) {
+            let table = table_of(st, key);
+            if let Some(tid) = table {
                 old_lay.entry(tid).or_insert_with(|| Layout::of(st, tid));
-                if let HwpOp::Text(t) = op {
-                    // 상태에 없는 칸 글(기본 빈 문단)은 None으로 둔다: `st.story`의 빈 글과 다르다.
-                    old_story
-                        .entry(t.key.clone())
-                        .or_insert_with(|| st.text.0.get(&t.key).cloned());
-                }
                 touched.insert(tid);
+            }
+            let held = table.is_some() || inner_owner(key).is_some();
+            if let (true, HwpOp::Text(t)) = (held, op) {
+                // 상태에 없는 칸·그릇 글(기본 빈 문단)은 None으로 둔다: `st.story`의 빈 글과 다르다.
+                old_story
+                    .entry(t.key.clone())
+                    .or_insert_with(|| st.text.0.get(&t.key).cloned());
+                if table.is_none() {
+                    inner.insert(t.key.clone());
+                }
             }
             let n = note_count(&st.story(key));
             st.apply(op).map_err(|e| e.to_string())?;
@@ -371,18 +382,19 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
         st.apply(op).map_err(|e| e.to_string())?;
         let after = st.story(&key);
         let st = &*st;
-        // 새로 들어온 표 embed는 상태로 만든다.
+        // 새로 들어온 embed는 상태로 만든다(표 속·그릇 글까지).
         let had: BTreeSet<u64> = obj_ids(&before).into_iter().collect();
-        let new_tables: Vec<u64> = obj_kinds(&after)
-            .into_iter()
-            .filter(|(id, k)| k == "tbl" && !had.contains(id))
-            .map(|(id, _)| id)
+        let kinds: HashMap<u64, String> = obj_kinds(&after).into_iter().collect();
+        let new_objs: Vec<(u64, &String)> = kinds
+            .iter()
+            .filter(|(id, _)| !had.contains(id))
+            .map(|(id, k)| (*id, k))
             .collect();
         notes |= note_count(&before) != note_count(&after);
         // 새 서식은 문단을 맞추기 전에 서식표에 넣고, 다시 흘리기 전에 해소한다. 열쇠 표는 한 번만
         // 만들고, 넣은 것이 있을 때만 다시 만든다.
         let mut interned = false;
-        let (changed, built) = loop {
+        let (changed, built, built_objs) = loop {
             // 서식표와 문단을 나눠 빌린다(열쇠 해석은 서식표, 맞추기는 문단).
             let Document {
                 doc_info,
@@ -393,8 +405,8 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
             let keys = Keys::of(doc_info, bin_data_content);
             let mut need = used_keys(&after);
             story_bins(st, &after, &mut need);
-            for &tid in &new_tables {
-                table_keys(st, tid, &keys, &mut need);
+            for &(id, kind) in &new_objs {
+                obj_keys(st, id, kind, &keys, &mut need);
             }
             let missing: Vec<String> = need.into_iter().filter(|k| lacks(&keys, k)).collect();
             if missing.is_empty() {
@@ -404,6 +416,8 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
                     old_lay: &HashMap::new(),
                     old_story: &HashMap::new(),
                     fresh: Vec::new(),
+                    made: Vec::new(),
+                    added: BTreeSet::new(),
                 };
                 let mut err = None;
                 let r = reconcile(
@@ -412,19 +426,14 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
                     &after,
                     &keys,
                     &mut |id| {
-                        let made = if new_tables.contains(&id) {
-                            pj.new_table(id)
-                                .map(|t| (Control::Table(Box::new(t)), None))
-                        } else {
-                            super::object::make(st, id, &keys)
-                        };
-                        made.map_err(|e| err = Some(e)).ok()
+                        let kind = kinds.get(&id).map_or("", String::as_str);
+                        pj.make_obj(id, kind).map_err(|e| err = Some(e)).ok()
                     },
                 );
                 if let Some(e) = err {
                     return Err(e);
                 }
-                break (r.map_err(|e| e.to_string())?, pj.fresh);
+                break (r.map_err(|e| e.to_string())?, pj.fresh, pj.made);
             }
             if interned {
                 return Err(format!("서식 열쇠 {}를 넣었는데 찾지 못한다", missing[0]));
@@ -436,22 +445,43 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
             core.rebuild_resolved_styles();
             interned = true;
         };
-        // 방금 상태로 지은 표는 그 앞 op에서 기억한 받기 전 모습이 맞지 않으니 잊는다.
+        // 방금 상태로 지은 표·개체는 그 앞 op에서 기억한 받기 전 모습이 맞지 않으니 잊는다.
         for tid in &built {
             touched.remove(tid);
             old_lay.remove(tid);
         }
-        old_story.retain(|k: &String, _| table_of(st, k).is_none_or(|t| !built.contains(&t)));
+        old_story.retain(|k: &String, _| {
+            table_of(st, k).is_none_or(|t| !built.contains(&t))
+                && inner_owner(k).is_none_or(|o| !built.contains(&o) && !built_objs.contains(&o))
+        });
+        inner.retain(|k| old_story.contains_key(k));
         fresh.extend(built);
+        made.extend(built_objs);
         refresh(core, si, changed);
     }
-    if !(touched.is_empty() && fresh.is_empty() && objs.is_empty()) {
-        sync_tables(st, core, &touched, &old_lay, &old_story, &fresh, &objs)?;
+    if !(touched.is_empty()
+        && fresh.is_empty()
+        && made.is_empty()
+        && objs.is_empty()
+        && inner.is_empty())
+    {
+        let seen = Seen {
+            touched: &touched,
+            fresh: &fresh,
+            made: &made,
+            objs: &objs,
+            inner: &inner,
+        };
+        sync_tables(st, core, &seen, &old_lay, &old_story)?;
     }
-    if !objs.is_empty() || ops.iter().any(|op| matches!(op, HwpOp::Text(_))) {
+    let shaped = !objs.is_empty() || ops.iter().any(|op| matches!(op, HwpOp::Text(_)));
+    if shaped {
         separate_field_ids(core);
+        // 자동 번호(캡션·쪽 번호 …)는 상태에 없다: 개체·글이 바뀌면 문서 차례로 다시 매긴다(편집 명령이
+        // 캡션을 달고 뗄 때와 같은 것).
+        crate::parser::assign_auto_numbers(&mut core.document);
     }
-    if notes {
+    if notes || shaped {
         // 각주·미주 번호는 상태에 없다(문서 순서로 매기는 값): 들고 나간 뒤 다시 매긴다.
         core.refresh_footnote_numbers(0);
         core.refresh_endnote_numbers(usize::MAX);
@@ -558,25 +588,62 @@ fn intern_any(doc: &mut Document, reg: &craft_collab_ot::reg::RegDoc, k: &str) -
 /// 반영한 표의 칸 문단을 다시 흘릴 자리: (구역, 문단, 표까지 경로, 표 controls 색인, 칸마다 문단 수).
 type Reflow = (usize, usize, Vec<(usize, usize, usize)>, usize, Vec<usize>);
 
-/// 바뀐 표를 상태에 맞추고, 맞춘 표와 새 표의 칸 문단을 다시 흘린 뒤 구역을 다시 조판한다.
+/// 개체 그릇 문단을 다시 흘리는 길(편집 명령이 쓰는 것과 같은 것).
+#[derive(Clone, Copy, PartialEq)]
+enum Flow {
+    /// 경로로 닿는 그릇(글상자·그림 캡션·머리말/꼬리말): 경로 칸 번호.
+    Path(usize),
+    /// 본문 표 캡션(칸 번호 65534).
+    TableCap,
+    /// 본문 각주·미주.
+    Note,
+    /// 편집 명령이 없는 그릇(숨은 설명·메모·도형 캡션 …): 문단은 다시 흘리지 않는다(메모처럼 둘레만).
+    None,
+}
+
+/// 반영한 개체 그릇: (구역, 문단, 개체까지 경로, 경로로 닿는가, 개체 controls 색인, 길, 문단 수).
+type InnerReflow = (usize, usize, Vec<(usize, usize, usize)>, bool, usize, Flow, usize);
+
+/// 이번 받기에서 바뀐 것들.
+struct Seen<'s> {
+    /// 속이 바뀐 표.
+    touched: &'s BTreeSet<u64>,
+    /// 본문 글을 맞추며 새로 지은 표.
+    fresh: &'s [u64],
+    /// 본문 글을 맞추며 새로 만든 표 밖 개체.
+    made: &'s [u64],
+    /// 값(`o:`)이 바뀐 개체.
+    objs: &'s BTreeSet<u64>,
+    /// 글이 바뀐 개체 그릇 스토리.
+    inner: &'s BTreeSet<String>,
+}
+
+/// 바뀐 표·개체·그릇을 상태에 맞추고, 그 문단을 다시 흘린 뒤 구역을 다시 조판한다.
 fn sync_tables(
     st: &HwpDoc,
     core: &mut DocumentCore,
-    touched: &BTreeSet<u64>,
+    seen: &Seen,
     old_lay: &HashMap<u64, Layout>,
     old_story: &HashMap<String, Option<Delta>>,
-    fresh: &[u64],
-    objs: &BTreeSet<u64>,
 ) -> Result<(), String> {
     let mut need = BTreeSet::new();
     {
         let keys = Keys::new(&core.document);
-        for &tid in touched {
+        for &tid in seen.touched {
             table_keys(st, tid, &keys, &mut need);
         }
-        for &id in objs {
+        for &id in seen.objs {
             if let Some(v) = st.reg.0.get(&super::object::obj_key(id)) {
-                need.extend(value_bins(v));
+                need.extend(super::object::value_bins(v));
+            }
+            obj_keys(st, id, "", &keys, &mut need);
+        }
+        for k in seen.inner {
+            let d = st.story(k);
+            need.extend(used_keys(&d));
+            story_bins(st, &d, &mut need);
+            for (id, kind) in obj_kinds(&d) {
+                obj_keys(st, id, &kind, &keys, &mut need);
             }
         }
         need.retain(|k| lacks(&keys, k));
@@ -588,6 +655,7 @@ fn sync_tables(
         core.rebuild_resolved_styles();
     }
     let mut reflow: Vec<Reflow> = Vec::new();
+    let mut inner_reflow: Vec<InnerReflow> = Vec::new();
     let mut body = BTreeSet::new();
     {
         let Document {
@@ -603,32 +671,24 @@ fn sync_tables(
             old_lay,
             old_story,
             fresh: Vec::new(),
+            made: Vec::new(),
+            added: BTreeSet::new(),
         };
         let secs = st.seq_ids(SECS);
+        let mut walk = Walk {
+            pj: &mut pj,
+            seen,
+            reflow: &mut reflow,
+            inner_reflow: &mut inner_reflow,
+            body: &mut body,
+            si: 0,
+            pi: 0,
+            blind: 0,
+        };
         for (si, sec) in sections.iter_mut().enumerate() {
+            walk.si = si;
             let story = st.story(&body_key(secs[si]));
-            let ids = obj_ids(&story);
-            let order = obj_order(&sec.paragraphs);
-            if ids.len() != order.len() {
-                return Err("본문 개체 수가 상태와 다르다".into());
-            }
-            for (id, (pi, ci)) in ids.into_iter().zip(order) {
-                let p = &mut sec.paragraphs[pi];
-                if let Control::Table(t) = &mut p.controls[ci] {
-                    let mut walk = Walk {
-                        pj: &mut pj,
-                        touched,
-                        fresh,
-                        objs,
-                        reflow: &mut reflow,
-                        si,
-                        pi,
-                    };
-                    walk.table(t, id, &mut Vec::new(), ci)?;
-                } else if objs.contains(&id) && update_obj(st, &keys, p, ci, id)? {
-                    body.insert((si, pi));
-                }
-            }
+            walk.list(&mut sec.paragraphs, &story, &mut Vec::new(), None)?;
         }
     }
     for (si, pi) in body {
@@ -657,6 +717,33 @@ fn sync_tables(
         core.mark_cell_control_dirty(si, pi, top);
         secs.insert(si);
     }
+    // 그릇 글은 그 편집 명령과 같은 길로 다시 흘린다(경로로 닿지 않는 깊은 곳은 그리기 때 짠다).
+    for (si, pi, prefix, reach, ci, flow, n) in inner_reflow {
+        match (reach, flow, prefix.is_empty()) {
+            (true, Flow::Path(idx), _) => {
+                let mut path = prefix.clone();
+                path.push((ci, idx, 0));
+                for cpi in 0..n {
+                    core.reflow_cell_paragraph_by_path(si, pi, &path, cpi);
+                }
+                core.recalculate_cell_paragraph_vpos_by_path(si, pi, &path, 0, None);
+            }
+            (true, Flow::TableCap, true) => {
+                for cpi in 0..n {
+                    core.reflow_cell_paragraph(si, pi, ci, 65534, cpi);
+                }
+            }
+            (true, Flow::Note, true) => {
+                for cpi in 0..n {
+                    core.reflow_footnote_paragraph(si, pi, ci, cpi);
+                }
+            }
+            _ => {}
+        }
+        let top = prefix.first().map_or(ci, |e| e.0);
+        core.mark_cell_control_dirty(si, pi, top);
+        secs.insert(si);
+    }
     // 표 구조 명령(insert_table_row_native 등)과 같은 뒤처리.
     for si in secs {
         core.document.sections[si].raw_stream = None;
@@ -666,18 +753,107 @@ fn sync_tables(
     Ok(())
 }
 
-/// 표를 따라 내려가며 바뀐 표를 맞추고 다시 흘릴 자리를 모은다.
+/// 문단 목록(본문·칸·그릇)을 따라 내려가며 바뀐 표·개체·그릇을 맞추고 다시 흘릴 자리를 모은다.
 struct Walk<'p, 'a> {
     pj: &'p mut Project<'a>,
-    touched: &'p BTreeSet<u64>,
-    fresh: &'p [u64],
-    objs: &'p BTreeSet<u64>,
+    seen: &'p Seen<'p>,
     reflow: &'p mut Vec<Reflow>,
+    inner_reflow: &'p mut Vec<InnerReflow>,
+    /// 다시 흘릴 본문 문단(구역, 문단).
+    body: &'p mut BTreeSet<(usize, usize)>,
     si: usize,
+    /// 지금 내려가는 본문 문단.
     pi: usize,
+    /// 경로로 닿지 않는 그릇(각주·표 캡션·숨은 설명 …) 안에 몇 겹 들어왔는가.
+    blind: usize,
 }
 
 impl Walk<'_, '_> {
+    /// 문단 목록 `paras`(스토리 `story`)의 개체들. `host`는 이 목록을 담은 (개체 controls 색인, 경로 칸
+    /// 번호)이고 본문이면 None. 이 목록 문단을 다시 흘려야 하면 참.
+    fn list(
+        &mut self,
+        paras: &mut [Paragraph],
+        story: &Delta,
+        prefix: &mut Vec<(usize, usize, usize)>,
+        host: Option<(usize, usize)>,
+    ) -> Result<bool, String> {
+        let ids = obj_ids(story);
+        let order = obj_order(paras);
+        if ids.len() != order.len() {
+            return Err("개체 수가 상태와 다르다".into());
+        }
+        let mut changed = false;
+        for (id, (pi, ci)) in ids.into_iter().zip(order) {
+            match host {
+                Some((hci, idx)) => prefix.push((hci, idx, pi)),
+                None => self.pi = pi,
+            }
+            let r = self.control(&mut paras[pi], ci, id, prefix);
+            if host.is_some() {
+                prefix.pop();
+            }
+            if r? {
+                changed = true;
+                if host.is_none() {
+                    self.body.insert((self.si, pi));
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    /// 개체 `p.controls[ci]`(id `id`): 표 속, 값, 그릇 글. 담은 문단을 다시 흘려야 하면 참.
+    fn control(
+        &mut self,
+        p: &mut Paragraph,
+        ci: usize,
+        id: u64,
+        prefix: &mut Vec<(usize, usize, usize)>,
+    ) -> Result<bool, String> {
+        let mut changed = false;
+        if let Control::Table(t) = &mut p.controls[ci] {
+            self.table(t, id, prefix, ci)?;
+        } else if self.seen.objs.contains(&id) {
+            changed |= update_obj(self.pj, p, ci, id)?;
+        }
+        // 이번에 지은 개체는 그릇 글도 이미 상태 모습이다(다시 흘리기만 한다).
+        let built = self.pj.made.contains(&id) || self.pj.fresh.contains(&id);
+        let new = built || self.seen.made.contains(&id) || self.seen.fresh.contains(&id);
+        let flows = flows(&p.controls[ci]);
+        let (st, keys) = (self.pj.st, self.pj.keys);
+        for ((name, paras), flow) in containers(&mut p.controls[ci]).into_iter().zip(flows) {
+            let key = inner_key(id, &name);
+            let after = cell_story(st, &key, keys);
+            let empty = || paras_to_delta(&[Paragraph::new_empty()], keys, &mut |_, _, _| 0);
+            let before = match self.pj.old_story.get(&key) {
+                _ if built => None,
+                Some(Some(d)) => Some(d.clone()),
+                Some(None) => Some(empty()),
+                None if self.pj.added.contains(&key) => Some(empty()),
+                None => None,
+            };
+            let mut re = new;
+            if let Some(before) = before {
+                self.pj.cell_paras(paras, &before, &after)?;
+                re = true;
+            }
+            let blind = !matches!(flow, Flow::Path(_));
+            let idx = if let Flow::Path(i) = flow { i } else { 0 };
+            self.blind += usize::from(blind);
+            let r = self.list(paras, &after, prefix, Some((ci, idx)));
+            self.blind -= usize::from(blind);
+            re |= r?;
+            if re {
+                let reach = self.blind == 0;
+                self.inner_reflow
+                    .push((self.si, self.pi, prefix.clone(), reach, ci, flow, paras.len()));
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+
     fn table(
         &mut self,
         t: &mut Table,
@@ -685,8 +861,8 @@ impl Walk<'_, '_> {
         prefix: &mut Vec<(usize, usize, usize)>,
         ci: usize,
     ) -> Result<(), String> {
-        let built = self.fresh.contains(&tid) || self.pj.fresh.contains(&tid);
-        let rebuilt = !built && self.touched.contains(&tid);
+        let built = self.seen.fresh.contains(&tid) || self.pj.fresh.contains(&tid);
+        let rebuilt = !built && self.seen.touched.contains(&tid);
         if rebuilt {
             self.pj.rebuild(t, tid)?;
         }
@@ -699,29 +875,15 @@ impl Walk<'_, '_> {
         for (cell_idx, cell) in t.cells.iter_mut().enumerate() {
             let key = cell_key(lay.rows[cell.row as usize], lay.cols[cell.col as usize]);
             let story = cell_story(self.pj.st, &key, self.pj.keys);
-            let ids = obj_ids(&story);
-            let order = obj_order(&cell.paragraphs);
-            if ids.len() != order.len() {
-                return Err("칸 개체 수가 상태와 다르다".into());
-            }
-            for (id, (cpi, nci)) in ids.into_iter().zip(order) {
-                let p = &mut cell.paragraphs[cpi];
-                if let Control::Table(inner) = &mut p.controls[nci] {
-                    prefix.push((ci, cell_idx, cpi));
-                    let r = self.table(inner, id, prefix, nci);
-                    prefix.pop();
-                    r?;
-                } else if self.objs.contains(&id) {
-                    reflow |= update_obj(self.pj.st, self.pj.keys, p, nci, id)?;
-                }
-            }
+            reflow |= self.list(&mut cell.paragraphs, &story, prefix, Some((ci, cell_idx)))?;
         }
         self.push_reflow(reflow, t, prefix, ci);
         Ok(())
     }
 
     fn push_reflow(&mut self, yes: bool, t: &Table, prefix: &[(usize, usize, usize)], ci: usize) {
-        if yes {
+        // 경로로 닿지 않는 그릇 속 표는 편집 명령도 없다: 그리기 때 짠다.
+        if yes && self.blind == 0 {
             let paras = t.cells.iter().map(|c| c.paragraphs.len()).collect();
             self.reflow
                 .push((self.si, self.pi, prefix.to_vec(), ci, paras));
@@ -729,24 +891,40 @@ impl Walk<'_, '_> {
     }
 }
 
+/// 개체 그릇마다([`containers`] 차례) 다시 흘리는 길. 글상자 경로 번호는 묶음 속까지 센 글상자 차례
+/// (`get_textbox_at_mut`와 같다).
+fn flows(c: &Control) -> Vec<Flow> {
+    let mut tb = 0;
+    super::object::container_lists(c)
+        .into_iter()
+        .map(|(name, _)| match c {
+            Control::Shape(_) if name.ends_with("tb") => {
+                tb += 1;
+                Flow::Path(tb - 1)
+            }
+            Control::Picture(_) | Control::Header(_) | Control::Footer(_) => Flow::Path(0),
+            Control::Table(_) => Flow::TableCap,
+            Control::Footnote(_) | Control::Endnote(_) => Flow::Note,
+            _ => Flow::None,
+        })
+        .collect()
+}
+
 /// 문서 개체 `p.controls[ci]`를 상태 값 `o:<id>`에 맞춘다(안 문단·각주 번호는 그대로). 바꿨으면 참.
-fn update_obj(
-    st: &HwpDoc,
-    keys: &Keys,
-    p: &mut Paragraph,
-    ci: usize,
-    id: u64,
-) -> Result<bool, String> {
-    let Some(v) = st.reg.0.get(&super::object::obj_key(id)) else {
+/// 새로 생긴 그릇(새 캡션 등)은 `pj.added`에 적어 상태 글로 채우게 한다.
+fn update_obj(pj: &mut Project, p: &mut Paragraph, ci: usize, id: u64) -> Result<bool, String> {
+    let Some(v) = pj.st.reg.0.get(&super::object::obj_key(id)) else {
         return Ok(false);
     };
     p.align_ctrl_data_records();
     let data = p.ctrl_data_records[ci].as_deref();
-    if obj_value(&p.controls[ci], data, keys).0 == *v {
+    if obj_value(&p.controls[ci], data, pj.keys).0 == *v {
         return Ok(false);
     }
-    let (mut c, data) = from_value(v, keys)?;
-    keep_inner(&mut p.controls[ci], &mut c);
+    let (mut c, data) = from_value(v, pj.keys)?;
+    for name in keep_inner(&mut p.controls[ci], &mut c) {
+        pj.added.insert(inner_key(id, &name));
+    }
     p.controls[ci] = c;
     p.ctrl_data_records[ci] = data;
     p.invalidate_layout_inputs();

@@ -1096,7 +1096,7 @@ fn write_cell_list_extra<W: std::io::Write>(
     Ok(())
 }
 
-fn serialize_caption(caption: &Caption, level: u16, records: &mut Vec<Record>) {
+pub(crate) fn serialize_caption(caption: &Caption, level: u16, records: &mut Vec<Record>) {
     match try_serialize_caption(caption, level, records, &crate::storage::Unbounded) {
         Ok(()) => (),
         Err(never) => match never {},

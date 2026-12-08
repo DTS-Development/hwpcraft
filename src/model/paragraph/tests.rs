@@ -1735,3 +1735,45 @@ fn page_hide_moves_slots_and_field_ranges() {
         .unwrap();
     assert_eq!(field(&core), (true, before), "뺀 뒤");
 }
+
+/// 따로 넣은 자동 번호 뒤 공백은 번호 자리표가 된다(파서 꼴). 이미 자리표인 것은 그대로다.
+/// 문단 끝 공백도 같다(다음 글자로 폭을 잴 수 없는 자리).
+#[test]
+fn auto_number_takes_following_space_as_placeholder() {
+    use crate::model::control::AutoNumber;
+    let mut p = Paragraph {
+        text: " 가".to_string(),
+        char_offsets: vec![8, 9],
+        char_count: 11,
+        controls: vec![Control::AutoNumber(AutoNumber::default())],
+        char_shapes: vec![
+            CharShapeRef { start_pos: 0, char_shape_id: 1 },
+            CharShapeRef { start_pos: 9, char_shape_id: 2 },
+        ],
+        has_para_text: true,
+        ..Default::default()
+    };
+    p.own_number_placeholder(0);
+    assert_eq!(p.char_offsets, vec![0, 8]);
+    assert_eq!(p.char_count, 10);
+    assert_eq!(p.control_text_positions(), vec![0]);
+    let starts: Vec<u32> = p.char_shapes.iter().map(|c| c.start_pos).collect();
+    assert_eq!(starts, vec![0, 8]);
+    let before = p.clone();
+    p.own_number_placeholder(0);
+    assert_eq!(p.char_offsets, before.char_offsets);
+    assert_eq!(p.char_count, before.char_count);
+
+    let mut q = Paragraph {
+        text: "표 ".to_string(),
+        char_offsets: vec![0, 9],
+        char_count: 11,
+        controls: vec![Control::AutoNumber(AutoNumber::default())],
+        has_para_text: true,
+        ..Default::default()
+    };
+    q.own_number_placeholder(1);
+    assert_eq!(q.char_offsets, vec![0, 1]);
+    assert_eq!(q.char_count, 10);
+    assert_eq!(q.control_text_positions(), vec![1]);
+}
