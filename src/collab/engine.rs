@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 
 use super::formats::{ensure_key, intern, sync_styles, Keys, Tbl, STY_PREFIX};
+use super::object::{ensure_bin, from_value, keep_inner, obj_value, story_bins, value_bins};
 use super::reconcile::{reconcile, Changed};
 use super::state::{text_op, HwpDoc, HwpOp, IdGen, KeyedSeq};
 use super::story::{obj_ids, obj_kinds, obj_order, paras_to_delta, K_CHAR, K_PARA};
@@ -320,8 +321,13 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
     let mut old_lay = HashMap::new();
     let mut old_story = HashMap::new();
     let mut fresh = Vec::new();
+    let mut objs = BTreeSet::new();
+    let mut notes = false;
     for op in ops {
         if let HwpOp::Reg(r) = op {
+            if let Some(id) = r.key.strip_prefix("o:").and_then(|n| n.parse::<u64>().ok()) {
+                objs.insert(id);
+            }
             if r.key.starts_with(STY_PREFIX) {
                 st.apply(op).map_err(|e| e.to_string())?;
                 if sync_styles(&mut core.document, &st.reg)? {
@@ -354,7 +360,11 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
                 }
                 touched.insert(tid);
             }
+            let n = note_count(&st.story(key));
             st.apply(op).map_err(|e| e.to_string())?;
+            if let HwpOp::Text(t) = op {
+                notes |= n != note_count(&st.story(&t.key));
+            }
             continue;
         };
         let before = st.story(&key);
@@ -368,6 +378,7 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
             .filter(|(id, k)| k == "tbl" && !had.contains(id))
             .map(|(id, _)| id)
             .collect();
+        notes |= note_count(&before) != note_count(&after);
         // 새 서식은 문단을 맞추기 전에 서식표에 넣고, 다시 흘리기 전에 해소한다. 열쇠 표는 한 번만
         // 만들고, 넣은 것이 있을 때만 다시 만든다.
         let mut interned = false;
@@ -381,13 +392,11 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
             } = &mut core.document;
             let keys = Keys::of(doc_info, bin_data_content);
             let mut need = used_keys(&after);
+            story_bins(st, &after, &mut need);
             for &tid in &new_tables {
                 table_keys(st, tid, &keys, &mut need);
             }
-            let missing: Vec<String> = need
-                .into_iter()
-                .filter(|k| keys.lookup(k).is_none())
-                .collect();
+            let missing: Vec<String> = need.into_iter().filter(|k| lacks(&keys, k)).collect();
             if missing.is_empty() {
                 let mut pj = Project {
                     st,
@@ -403,16 +412,13 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
                     &after,
                     &keys,
                     &mut |id| {
-                        if !new_tables.contains(&id) {
-                            return None;
-                        }
-                        match pj.new_table(id) {
-                            Ok(t) => Some(Control::Table(Box::new(t))),
-                            Err(e) => {
-                                err = Some(e);
-                                None
-                            }
-                        }
+                        let made = if new_tables.contains(&id) {
+                            pj.new_table(id)
+                                .map(|t| (Control::Table(Box::new(t)), None))
+                        } else {
+                            super::object::make(st, id, &keys)
+                        };
+                        made.map_err(|e| err = Some(e)).ok()
                     },
                 );
                 if let Some(e) = err {
@@ -424,9 +430,8 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
                 return Err(format!("서식 열쇠 {}를 넣었는데 찾지 못한다", missing[0]));
             }
             drop(keys);
-            let mut added = false;
             for k in &missing {
-                intern(&mut core.document, &st.reg, k, 0, &mut added)?;
+                intern_any(&mut core.document, &st.reg, k)?;
             }
             core.rebuild_resolved_styles();
             interned = true;
@@ -440,10 +445,114 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
         fresh.extend(built);
         refresh(core, si, changed);
     }
-    if touched.is_empty() && fresh.is_empty() {
-        return Ok(());
+    if !(touched.is_empty() && fresh.is_empty() && objs.is_empty()) {
+        sync_tables(st, core, &touched, &old_lay, &old_story, &fresh, &objs)?;
     }
-    sync_tables(st, core, &touched, &old_lay, &old_story, &fresh)
+    if !objs.is_empty() || ops.iter().any(|op| matches!(op, HwpOp::Text(_))) {
+        separate_field_ids(core);
+    }
+    if notes {
+        // 각주·미주 번호는 상태에 없다(문서 순서로 매기는 값): 들고 나간 뒤 다시 매긴다.
+        core.refresh_footnote_numbers(0);
+        core.refresh_endnote_numbers(usize::MAX);
+        core.paginate_if_needed();
+    }
+    Ok(())
+}
+
+/// 여러 쪽이 동시에 만든 누름틀·메모는 각자 `최댓값 + 1`로 필드 id와 메모 번호를 받아 겹칠 수 있다.
+/// 문서 차례로 앞의 것은 그대로 두고 뒤에 겹친 것에 새 값을 준다. 모든 쪽이 같은 상태에서 같은
+/// 계산을 하니 같은 값이 되고, 바뀐 개체 값은 반영 뒤 맞춤으로 상태에 들어간다. 겹치지 않으면 손대지
+/// 않는다(불러온 문서의 id는 그대로).
+fn separate_field_ids(core: &mut DocumentCore) {
+    use crate::document_core::queries::memo_query::{is_memo_field, max_memo_number, memo_number};
+    let mut max_id = core.next_click_here_field_id().saturating_sub(1);
+    let mut max_memo = max_memo_number(&core.document);
+    let (mut ids, mut memos) = (BTreeSet::new(), BTreeSet::new());
+    let mut fix = |p: &mut Paragraph, ci: usize| {
+        let Some(Control::Field(f)) = p.controls.get_mut(ci) else {
+            return;
+        };
+        if f.field_id != 0 && !ids.insert(f.field_id) {
+            let old = f.field_id;
+            max_id += 1;
+            f.field_id = max_id;
+            ids.insert(max_id);
+            for r in p.field_ranges.iter_mut() {
+                if r.control_idx == ci && r.end_field_id == old {
+                    r.end_field_id = max_id;
+                }
+            }
+        }
+        let Some(Control::Field(f)) = p.controls.get_mut(ci) else {
+            return;
+        };
+        if is_memo_field(f) {
+            let n = memo_number(f);
+            if n != 0 && !memos.insert(n) {
+                max_memo += 1;
+                memos.insert(max_memo);
+                set_memo_number(f, max_memo);
+            }
+        }
+    };
+    for sec in &mut core.document.sections {
+        each_control(&mut sec.paragraphs, &mut fix);
+    }
+}
+
+/// 메모 번호: `memo_index`와 명령 문자열의 셋째 칸(`MEMO/모양/번호/…`)을 함께 바꾼다.
+fn set_memo_number(f: &mut crate::model::control::Field, n: u32) {
+    f.memo_index = n;
+    let mut parts: Vec<String> = f.command.split('/').map(str::to_string).collect();
+    if let Some(t) = parts.get_mut(2) {
+        *t = n.to_string();
+        f.command = parts.join("/");
+    }
+}
+
+/// 문단들의 모든 컨트롤을 문서 차례로(표 칸·개체 안 문단까지) 돈다.
+fn each_control(paras: &mut [Paragraph], f: &mut dyn FnMut(&mut Paragraph, usize)) {
+    for p in paras {
+        for ci in 0..p.controls.len() {
+            f(p, ci);
+            let c = &mut p.controls[ci];
+            if let Control::Table(t) = c {
+                for cell in &mut t.cells {
+                    each_control(&mut cell.paragraphs, f);
+                }
+            }
+            for (_, inner) in super::object::containers(c) {
+                each_control(inner, f);
+            }
+        }
+    }
+}
+
+/// 스토리의 각주·미주 수.
+fn note_count(d: &Delta) -> usize {
+    obj_kinds(d)
+        .iter()
+        .filter(|(_, k)| k == "fn" || k == "en")
+        .count()
+}
+
+/// 열쇠(서식 열쇠나 그림 자료 `bin.`)가 문서에 없는가.
+fn lacks(keys: &Keys, k: &str) -> bool {
+    if k.starts_with("bin.") {
+        keys.find_bin(k).is_none()
+    } else {
+        keys.lookup(k).is_none()
+    }
+}
+
+/// 상태의 값으로 열쇠를 문서에 넣는다(서식표 항목이나 그림 자료).
+fn intern_any(doc: &mut Document, reg: &craft_collab_ot::reg::RegDoc, k: &str) -> Result<(), String> {
+    if k.starts_with("bin.") {
+        return ensure_bin(doc, reg, k);
+    }
+    let mut added = false;
+    intern(doc, reg, k, 0, &mut added).map(|_| ())
 }
 
 /// 반영한 표의 칸 문단을 다시 흘릴 자리: (구역, 문단, 표까지 경로, 표 controls 색인, 칸마다 문단 수).
@@ -457,6 +566,7 @@ fn sync_tables(
     old_lay: &HashMap<u64, Layout>,
     old_story: &HashMap<String, Option<Delta>>,
     fresh: &[u64],
+    objs: &BTreeSet<u64>,
 ) -> Result<(), String> {
     let mut need = BTreeSet::new();
     {
@@ -464,16 +574,21 @@ fn sync_tables(
         for &tid in touched {
             table_keys(st, tid, &keys, &mut need);
         }
-        need.retain(|k| keys.lookup(k).is_none());
+        for &id in objs {
+            if let Some(v) = st.reg.0.get(&super::object::obj_key(id)) {
+                need.extend(value_bins(v));
+            }
+        }
+        need.retain(|k| lacks(&keys, k));
     }
     if !need.is_empty() {
-        let mut added = false;
         for k in &need {
-            intern(&mut core.document, &st.reg, k, 0, &mut added)?;
+            intern_any(&mut core.document, &st.reg, k)?;
         }
         core.rebuild_resolved_styles();
     }
     let mut reflow: Vec<Reflow> = Vec::new();
+    let mut body = BTreeSet::new();
     {
         let Document {
             doc_info,
@@ -498,19 +613,34 @@ fn sync_tables(
                 return Err("본문 개체 수가 상태와 다르다".into());
             }
             for (id, (pi, ci)) in ids.into_iter().zip(order) {
-                if let Control::Table(t) = &mut sec.paragraphs[pi].controls[ci] {
+                let p = &mut sec.paragraphs[pi];
+                if let Control::Table(t) = &mut p.controls[ci] {
                     let mut walk = Walk {
                         pj: &mut pj,
                         touched,
                         fresh,
+                        objs,
                         reflow: &mut reflow,
                         si,
                         pi,
                     };
                     walk.table(t, id, &mut Vec::new(), ci)?;
+                } else if objs.contains(&id) && update_obj(st, &keys, p, ci, id)? {
+                    body.insert((si, pi));
                 }
             }
         }
+    }
+    for (si, pi) in body {
+        refresh(
+            core,
+            si,
+            Changed {
+                start: pi,
+                removed: 1,
+                inserted: 1,
+            },
+        );
     }
     let mut secs = BTreeSet::new();
     for (si, pi, prefix, ci, paras) in reflow {
@@ -541,6 +671,7 @@ struct Walk<'p, 'a> {
     pj: &'p mut Project<'a>,
     touched: &'p BTreeSet<u64>,
     fresh: &'p [u64],
+    objs: &'p BTreeSet<u64>,
     reflow: &'p mut Vec<Reflow>,
     si: usize,
     pi: usize,
@@ -559,13 +690,10 @@ impl Walk<'_, '_> {
         if rebuilt {
             self.pj.rebuild(t, tid)?;
         }
-        if built || rebuilt {
-            let paras = t.cells.iter().map(|c| c.paragraphs.len()).collect();
-            self.reflow
-                .push((self.si, self.pi, prefix.clone(), ci, paras));
-        }
+        let mut reflow = built || rebuilt;
         let lay = Layout::of(self.pj.st, tid);
         if lay.is_empty() {
+            self.push_reflow(reflow, t, prefix, ci);
             return Ok(());
         }
         for (cell_idx, cell) in t.cells.iter_mut().enumerate() {
@@ -577,16 +705,52 @@ impl Walk<'_, '_> {
                 return Err("칸 개체 수가 상태와 다르다".into());
             }
             for (id, (cpi, nci)) in ids.into_iter().zip(order) {
-                if let Control::Table(inner) = &mut cell.paragraphs[cpi].controls[nci] {
+                let p = &mut cell.paragraphs[cpi];
+                if let Control::Table(inner) = &mut p.controls[nci] {
                     prefix.push((ci, cell_idx, cpi));
                     let r = self.table(inner, id, prefix, nci);
                     prefix.pop();
                     r?;
+                } else if self.objs.contains(&id) {
+                    reflow |= update_obj(self.pj.st, self.pj.keys, p, nci, id)?;
                 }
             }
         }
+        self.push_reflow(reflow, t, prefix, ci);
         Ok(())
     }
+
+    fn push_reflow(&mut self, yes: bool, t: &Table, prefix: &[(usize, usize, usize)], ci: usize) {
+        if yes {
+            let paras = t.cells.iter().map(|c| c.paragraphs.len()).collect();
+            self.reflow
+                .push((self.si, self.pi, prefix.to_vec(), ci, paras));
+        }
+    }
+}
+
+/// 문서 개체 `p.controls[ci]`를 상태 값 `o:<id>`에 맞춘다(안 문단·각주 번호는 그대로). 바꿨으면 참.
+fn update_obj(
+    st: &HwpDoc,
+    keys: &Keys,
+    p: &mut Paragraph,
+    ci: usize,
+    id: u64,
+) -> Result<bool, String> {
+    let Some(v) = st.reg.0.get(&super::object::obj_key(id)) else {
+        return Ok(false);
+    };
+    p.align_ctrl_data_records();
+    let data = p.ctrl_data_records[ci].as_deref();
+    if obj_value(&p.controls[ci], data, keys).0 == *v {
+        return Ok(false);
+    }
+    let (mut c, data) = from_value(v, keys)?;
+    keep_inner(&mut p.controls[ci], &mut c);
+    p.controls[ci] = c;
+    p.ctrl_data_records[ci] = data;
+    p.invalidate_layout_inputs();
+    Ok(true)
 }
 
 /// 고친 구역을 다시 조판한다. 원본 스트림은 버린다(저장이 모델에서 다시 쓴다).

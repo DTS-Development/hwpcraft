@@ -82,6 +82,23 @@ impl OriginalFormat {
         }
         self.runs.push(Run { len, format });
     }
+    /// 글자마다의 원래 서식(동시 편집이 글자 속성으로 싣는다).
+    pub(crate) fn char_formats(&self) -> Vec<serde_json::Value> {
+        self.runs
+            .iter()
+            .flat_map(|r| {
+                std::iter::repeat_n(serde_json::to_value(r.format).unwrap_or_default(), r.len)
+            })
+            .collect()
+    }
+    /// 글자마다의 원래 서식으로 다시 짓는다. 읽을 수 없는 값이 있으면 `None`.
+    pub(crate) fn from_char_formats(v: &[serde_json::Value]) -> Option<Self> {
+        let mut out = Self::default();
+        for f in v {
+            out.push(1, serde_json::from_value(f.clone()).ok()?);
+        }
+        Some(out)
+    }
     pub fn valid_for(&self, len: usize) -> bool {
         self.runs
             .iter()

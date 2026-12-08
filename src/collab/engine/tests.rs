@@ -159,6 +159,31 @@ fn settle_fixup(key: &str) -> bool {
                 .any(|s| key.ends_with(s)))
 }
 
+/// 문서가 담지 못하는 누름틀 범위 상태(끝 글자 뒤 개체가 범위 안 등)를 문서 모습으로 고치는 맞춤:
+/// 원자는 그대로 두고 범위 속성만 바꾼다.
+fn range_fixup(d: &craft_collab_ot::text::Delta) -> bool {
+    use crate::collab::story::{K_FIELD, K_LINK_FMT};
+    use craft_collab_ot::text::Op;
+    d.ops().iter().all(|op| match op {
+        Op::Retain { attrs, .. } => attrs
+            .iter()
+            .flat_map(|a| a.keys())
+            .all(|k| k == K_FIELD || k == K_LINK_FMT),
+        _ => false,
+    })
+}
+
+/// 겹친 필드 id·메모 번호를 다시 매긴 누름틀·메모 개체 값.
+fn field_fixup(st: &HwpDoc, key: &str) -> bool {
+    let Some(id) = key.strip_prefix("o:").and_then(|n| n.parse::<u64>().ok()) else {
+        return false;
+    };
+    st.text
+        .0
+        .values()
+        .any(|d| crate::collab::story::obj_kinds(d).contains(&(id, "field".to_string())))
+}
+
 pub(crate) struct Server {
     pub(crate) log: Vec<(usize, Entry<HwpOp>)>,
 }
@@ -195,12 +220,17 @@ impl Server {
             .unwrap_or_else(|err| panic!("rev {} 반영: {err}", e.rev));
         // 반영 뒤 문서는 상태와 같다. 다만 동시 구조 편집(행·열·합치기)이 만난 표는 저장본 모습으로
         // 맞출 것(넘친 높이, 다시 열 때 고칠 칸 폭)이 생길 수 있어, 그 맞춤만은 내 편집으로 보낸다.
+        // 문서가 담지 못하는 누름틀 범위 속성, 동시에 만들어 겹친 필드 id·메모 번호도 같다.
         // 모든 쪽이 같은 상태에서 같은 계산을 하니 같은 값으로 모인다.
         let again = s.capture();
         assert!(
             again
                 .iter()
-                .all(|op| matches!(op, HwpOp::Reg(r) if settle_fixup(&r.key))),
+                .all(|op| match op {
+                    HwpOp::Reg(r) => settle_fixup(&r.key) || field_fixup(&s.st, &r.key),
+                    HwpOp::Text(t) => range_fixup(&t.delta),
+                    _ => false,
+                }),
             "반영 뒤 문서가 상태와 다르다: {again:?}"
         );
         if !again.is_empty() {
@@ -256,8 +286,9 @@ pub(crate) fn run_sites(
             }
         }
     }
-    // 다 보내고 다 받는다.
-    loop {
+    // 다 보내고 다 받는다. 맞춤이 서로 주고받으며 끝나지 않으면 실패다.
+    for round in 0.. {
+        assert!(round < 20, "seed {seed}: 맞춤이 끝나지 않는다");
         for (c, s) in all.iter_mut().enumerate() {
             server.send(c, s);
         }
@@ -282,7 +313,7 @@ pub(crate) fn run_sites(
 }
 
 /// 반영한 문서를 HWP로 저장해 다시 열어도 상태와 같다(동기화 자료는 파일에 없다).
-fn exported_matches_state(s: &mut Site, seed: u64) {
+pub(crate) fn exported_matches_state(s: &mut Site, seed: u64) {
     let bytes = s
         .core
         .export_hwp_native()

@@ -15,7 +15,7 @@ use craft_collab_ot::text::{Attrs, Delta, Insert, Op};
 use serde_json::{json, Value};
 
 use crate::model::control::Control;
-use crate::model::paragraph::{ColumnBreakType, Paragraph};
+use crate::model::paragraph::{ColumnBreakType, FieldRange, Paragraph};
 
 /// 글자 모양(글자·문단 끝 embed 속성).
 pub const K_CHAR: &str = "c";
@@ -25,6 +25,14 @@ pub const K_PARA: &str = "ps";
 pub const K_STYLE: &str = "st";
 /// 단·쪽 나눔 종류.
 pub const K_BREAK: &str = "br";
+/// 글자·개체를 품은 누름틀 범위 수(깊이). 개체 id는 잡기 차분에서 지워지므로 깊이로 싣는다: 범위는
+/// 여는 개체(`fe`)부터 그보다 깊은 원자가 이어지는 데까지다.
+pub const K_FIELD: &str = "f";
+/// 범위를 여는 개체(누름틀)의 표지: 값은 짝 끝의 `end_field_id`. 없으면 같은 문단에 범위가 없다.
+pub const K_FIELD_END: &str = "fe";
+/// 링크 글자의 원래 서식(rhwp 보조 스트림 `hyperlink_format`을 글자마다). 여는 개체에는 `true`(서식
+/// 기록이 있다는 표지, 빈 링크도). 글자 편집을 따라가는 값이라 개체 값이 아니라 글자 속성으로 싣는다.
+pub const K_LINK_FMT: &str = "lf";
 
 /// 문단 하나를 이루는 원자.
 #[derive(Clone, Debug, PartialEq)]
@@ -200,30 +208,225 @@ pub fn para_atoms(
     let objs = obj_places(p, chars.len());
 
     let mut out = Vec::with_capacity(chars.len() + objs.len() + 1);
+    // 개체 원자마다 (원자 색인, controls 색인, id).
+    let mut placed = Vec::with_capacity(objs.len());
+    let mut char_at = Vec::with_capacity(chars.len());
     let mut oi = 0;
+    let mut push_obj = |out: &mut Vec<Atom>, ci: usize| {
+        let id = obj_id(ci, &p.controls[ci]);
+        placed.push((out.len(), ci, id));
+        out.push(Atom::Obj(id, ctrl_kind(&p.controls[ci]).into(), Attrs::new()));
+    };
     for (i, &ch) in chars.iter().enumerate() {
         while oi < objs.len() && objs[oi].0 <= i {
-            let ci = objs[oi].1;
-            out.push(Atom::Obj(
-                obj_id(ci, &p.controls[ci]),
-                ctrl_kind(&p.controls[ci]).into(),
-                Attrs::new(),
-            ));
+            push_obj(&mut out, objs[oi].1);
             oi += 1;
         }
         let cs = p.char_shape_id_at(i).unwrap_or(0);
+        char_at.push(out.len());
         out.push(Atom::Ch(ch, one(K_CHAR, fmt.char_shape(cs))));
     }
     while oi < objs.len() {
-        let ci = objs[oi].1;
-        out.push(Atom::Obj(
-            obj_id(ci, &p.controls[ci]),
-            ctrl_kind(&p.controls[ci]).into(),
-            Attrs::new(),
-        ));
+        push_obj(&mut out, objs[oi].1);
         oi += 1;
     }
+    mark_fields(p, &mut out, &objs, &placed, &char_at);
     out.push(Atom::End(para_attrs(p, fmt)));
+    out
+}
+
+/// 누름틀 범위를 원자 속성으로: 여는 개체에 `fe`, 범위 안의 글자·개체에 `f`(품은 범위 수).
+///
+/// 개체가 범위 안인지는 저장기가 끝 자리를 내는 차례로 정한다(`serializer::body_text`): 글자가 있는
+/// 범위는 시작 자리부터 끝 글자 앞까지가 안이고 끝 글자 위치의 개체는 밖이다. 빈 범위와 문단 끝에서
+/// 닫는 범위는 끝 자리의 개체 중 `control_idx + inner_slot_count`까지가 안이다(그 개체가 끝 자리에
+/// 없으면 끝 자리 개체 전부). 그래서 파서가 센 값과 편집이 남긴 값이
+/// 달라도 같은 스트림이면 같은 원자가 된다.
+fn mark_fields(
+    p: &Paragraph,
+    out: &mut [Atom],
+    objs: &[(usize, usize)],
+    placed: &[(usize, usize, u64)],
+    char_at: &[usize],
+) {
+    let mut depth = vec![0u64; out.len()];
+    for fr in &p.field_ranges {
+        let Some(&(at, ..)) = placed.iter().find(|(_, ci, _)| *ci == fr.control_idx) else {
+            continue;
+        };
+        let chars = char_at
+            .get(fr.start_char_idx..fr.end_char_idx.min(char_at.len()))
+            .unwrap_or_default();
+        let link = match &p.controls[fr.control_idx] {
+            Control::Field(f) => f
+                .hyperlink_format
+                .as_ref()
+                .filter(|h| h.valid_for(chars.len()))
+                .map(|h| h.char_formats()),
+            _ => None,
+        };
+        if let Atom::Obj(_, _, a) = &mut out[at] {
+            a.insert(K_FIELD_END.into(), json!(fr.end_field_id));
+            if link.is_some() {
+                a.insert(K_LINK_FMT.into(), json!(true));
+            }
+        }
+        for (&at, f) in chars.iter().zip(link.into_iter().flatten()) {
+            if let Atom::Ch(_, a) = &mut out[at] {
+                a.insert(K_LINK_FMT.into(), f);
+            }
+        }
+        let (start, end, last) = (
+            fr.start_char_idx,
+            fr.end_char_idx,
+            fr.control_idx + fr.inner_slot_count,
+        );
+        // 빈 범위와 문단 끝 범위는 끝 자리의 개체 중 `control_idx + inner_slot_count`까지가 안이다. 그
+        // 개체가 끝 자리에 없으면(편집이 남긴 값) 저장기는 끝 자리의 개체를 다 지나서 닫는다.
+        let tail = start == end || end == char_at.len();
+        let last_at_end = objs.iter().any(|&(pos, ci)| ci == last && pos == end);
+        let inside = objs.iter().zip(placed).filter(|((pos, ci), _)| {
+            let pos = *pos;
+            fr.control_idx < *ci
+                && if tail && pos == end {
+                    !last_at_end || *ci <= last
+                } else {
+                    // 끝 글자가 있으면 끝 자리는 그 위치의 무엇보다 먼저 닫힌다.
+                    (start..end).contains(&pos)
+                }
+        });
+        for at in chars
+            .iter()
+            .copied()
+            .chain(inside.map(|(_, (at, ..))| *at))
+        {
+            depth[at] += 1;
+        }
+    }
+    for (at, d) in depth.into_iter().enumerate() {
+        if d > 0 {
+            if let Atom::Ch(_, a) | Atom::Obj(_, _, a) = &mut out[at] {
+                a.insert(K_FIELD.into(), json!(d));
+            }
+        }
+    }
+}
+
+/// 원자의 누름틀 범위 속성으로 문단의 `field_ranges`(와 원시 갭)를 맞춘다. `sec`는 스토리 밖 머리
+/// 컨트롤(구역·단 정의) 수. 같은 원자에서 늘 같은 범위가 나온다(받은 쪽마다 같다).
+///
+/// 범위는 여는 개체(`fe`)에서 시작해 더 얕은 글자(또는 더 얕은 여는 개체, 문단 끝)에서 닫힌다. 개체는
+/// 범위를 닫지 않는다(동시에 넣은 개체가 링크를 끊지 않게). 여는 개체 없이 남은 깊이는 버린다.
+pub fn apply_field_ranges(p: &mut Paragraph, atoms: &[Atom], sec: usize) {
+    let mut positions = p.control_text_positions();
+    positions.resize(p.controls.len(), 0);
+    // (범위, 안에 든 마지막 개체의 controls 색인, 링크 글자 서식 — 표지가 있을 때)
+    type Open = (FieldRange, usize, Option<Vec<Option<Value>>>);
+    let mut done: Vec<Open> = Vec::new();
+    let mut open: Vec<Open> = Vec::new();
+    let (mut chars, mut k) = (0usize, 0usize);
+    for a in atoms {
+        let at = match a {
+            Atom::Ch(_, at) | Atom::Obj(_, _, at) => at,
+            Atom::End(_) => break,
+        };
+        let d = at.get(K_FIELD).and_then(Value::as_u64).unwrap_or(0) as usize;
+        let opens = at.get(K_FIELD_END).and_then(Value::as_u64);
+        if matches!(a, Atom::Ch(..)) || opens.is_some() {
+            while open.len() > d {
+                done.extend(open.pop());
+            }
+        }
+        match a {
+            Atom::Ch(..) => {
+                chars += 1;
+                for (r, _, link) in &mut open {
+                    r.end_char_idx = chars;
+                    if let Some(l) = link {
+                        l.push(at.get(K_LINK_FMT).cloned());
+                    }
+                }
+            }
+            _ => {
+                let ci = sec + k;
+                k += 1;
+                if let Some(slot) = positions.get_mut(ci) {
+                    *slot = chars;
+                }
+                for (_, last, _) in open.iter_mut().take(d) {
+                    *last = ci;
+                }
+                if let Some(e) = opens {
+                    let r = FieldRange {
+                        start_char_idx: chars,
+                        end_char_idx: chars,
+                        control_idx: ci,
+                        end_field_id: e as u32,
+                        inner_slot_count: 0,
+                    };
+                    let link = at.get(K_LINK_FMT).is_some().then(Vec::new);
+                    open.push((r, ci, link));
+                }
+            }
+        }
+    }
+    done.append(&mut open);
+    let mut ranges: Vec<FieldRange> = Vec::with_capacity(done.len());
+    for (mut r, last, link) in done {
+        r.inner_slot_count = last - r.control_idx;
+        if let Some(Control::Field(f)) = p.controls.get_mut(r.control_idx) {
+            f.hyperlink_format = link.and_then(|l| link_format(&l)).map(Box::new);
+        }
+        ranges.push(r);
+    }
+    ranges.sort_by_key(|r| r.control_idx);
+    if ranges.is_empty() && p.field_ranges.is_empty() {
+        return;
+    }
+    p.set_field_ranges(ranges, &positions);
+}
+
+/// 링크 글자 서식들로 원래 서식 기록을 짓는다. 서식 없는 글자(동시 편집으로 링크 안에 든 글자)는 앞
+/// 글자(맨 앞이면 처음 있는 글자) 서식을 잇는다 — 링크 안에 글자를 넣을 때와 같은 규칙.
+fn link_format(l: &[Option<Value>]) -> Option<crate::model::hyperlink_format::OriginalFormat> {
+    let mut prev = l.iter().flatten().next().cloned();
+    if prev.is_none() && !l.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(l.len());
+    for f in l {
+        if let Some(f) = f {
+            prev = Some(f.clone());
+        }
+        out.extend(prev.clone());
+    }
+    crate::model::hyperlink_format::OriginalFormat::from_char_formats(&out)
+}
+
+/// 누름틀 범위 속성(`f`·`fe`·`lf`)을 뺀 차분. 범위 속성은 원자 수·차례를 바꾸지 않고, 동시 편집이 만든
+/// 상태 중에는 문서가 그대로 담지 못하는 것(글자가 있는 범위의 끝 글자 뒤 개체가 범위 안)이 있다. 그런
+/// 상태를 거쳐 가는 묶음을 반영할 때 개체 id를 자리로 맞추는 비교는 이 속성을 보지 않는다(반영 뒤
+/// 맞춤은 내 편집으로 보낸다).
+pub fn without_range_attrs(d: &Delta) -> Delta {
+    let mut out = Delta::new();
+    for op in d.ops() {
+        match op {
+            Op::Insert { ins, attrs } => {
+                let attrs = attrs.as_ref().and_then(|a| {
+                    let mut a = a.clone();
+                    for k in [K_FIELD, K_FIELD_END, K_LINK_FMT] {
+                        a.remove(k);
+                    }
+                    opt(&a)
+                });
+                out.push(Op::Insert {
+                    ins: ins.clone(),
+                    attrs,
+                });
+            }
+            _ => out.push(op.clone()),
+        }
+    }
     out
 }
 

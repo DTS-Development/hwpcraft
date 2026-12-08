@@ -10,7 +10,7 @@ use craft_collab_ot::text::{Attrs, Delta};
 use std::collections::HashMap;
 
 use super::story::{
-    atoms_to_delta, break_type, delta_to_paras, obj_ids, para_atoms, story_controls, Atom, Formats,
+    apply_field_ranges, atoms_to_delta, break_type, delta_to_paras, obj_ids, para_atoms, story_controls, without_range_attrs, Atom, Formats,
     StoryError, K_BREAK, K_CHAR, K_PARA, K_STYLE,
 };
 use crate::model::control::Control;
@@ -66,12 +66,12 @@ fn old_paras(
         });
         out.push(OldPara { atoms, cis });
     }
-    // 문서가 옛 상태와 같아야 개체 id를 위치로 붙일 수 있다.
+    // 문서가 옛 상태와 같아야 개체 id를 위치로 붙일 수 있다(누름틀 범위 속성은 빼고 — `without_range_attrs`).
     let mut again = Delta::new();
     for p in &out {
         atoms_to_delta(&p.atoms, &mut again);
     }
-    if missing || next.next().is_some() || &again != before {
+    if missing || next.next().is_some() || without_range_attrs(&again) != without_range_attrs(before) {
         #[cfg(test)]
         return Err(StoryError::Bad(format!(
             "문서가 동시 편집 상태와 어긋난다\n문서 {again:?}\n상태 {before:?}"
@@ -89,7 +89,7 @@ pub fn reconcile(
     before: &Delta,
     after: &Delta,
     fmt: &dyn Formats,
-    make_obj: &mut dyn FnMut(u64) -> Option<Control>,
+    make_obj: &mut dyn FnMut(u64) -> Option<(Control, Option<Vec<u8>>)>,
 ) -> Result<Changed, StoryError> {
     let old = old_paras(paras, fmt, before)?;
     let mut new = delta_to_paras(after)?;
@@ -153,7 +153,10 @@ pub fn reconcile(
         paras.insert(pi, p);
     }
     for i in 0..mn {
-        apply_attrs(&mut paras[k + i], &new[k + i], fmt);
+        let p = &mut paras[k + i];
+        apply_attrs(p, &new[k + i], fmt);
+        let sec = p.controls.len() - story_controls(p).len();
+        apply_field_ranges(p, &new[k + i], sec);
     }
     Ok(Changed {
         start: k,
@@ -167,7 +170,13 @@ type Pool = HashMap<u64, (Control, Option<Vec<u8>>)>;
 
 fn take_control(p: &mut Paragraph, ci: usize) -> (Control, Option<Vec<u8>>) {
     let data = p.ctrl_data_records.get(ci).cloned().flatten();
-    (p.remove_control(ci), data)
+    // 범위를 여는 누름틀은 끝 자리까지 걷는다(범위는 끝에 원자로 다시 짓는다).
+    let ctrl = if p.field_ranges.iter().any(|r| r.control_idx == ci) {
+        p.remove_ranged_control(ci)
+    } else {
+        p.remove_control(ci)
+    };
+    (ctrl, data)
 }
 
 /// (원자 색인, controls 색인) — 개체 원자들.
@@ -244,7 +253,7 @@ fn insert_atoms(
     from: usize,
     to: usize,
     pool: &mut Pool,
-    make_obj: &mut dyn FnMut(u64) -> Option<Control>,
+    make_obj: &mut dyn FnMut(u64) -> Option<(Control, Option<Vec<u8>>)>,
 ) -> Result<(), StoryError> {
     let sec_count = p.controls.len() - story_controls(p).len();
     let mut cursor = atoms[..from]
@@ -275,11 +284,8 @@ fn insert_atoms(
             Atom::Obj(id, ..) => {
                 let (ctrl, data) = match pool.remove(id) {
                     Some(moved) => moved,
-                    None => (
-                        make_obj(*id)
-                            .ok_or_else(|| StoryError::Bad(format!("개체 {id}를 만들 수 없다")))?,
-                        None,
-                    ),
+                    None => make_obj(*id)
+                        .ok_or_else(|| StoryError::Bad(format!("개체 {id}를 만들 수 없다")))?,
                 };
                 p.insert_control_at(sec_count + objs, cursor, ctrl, data);
                 objs += 1;

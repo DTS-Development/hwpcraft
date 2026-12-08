@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 
 use super::engine::{erase_ids, story_diff, used_keys};
 use super::formats::{ensure_key, Keys, Tbl};
+use super::object::{capture_object, make, story_bins};
 use super::reconcile::reconcile;
 use super::state::{text_op, HwpDoc, HwpOp, IdGen, KeyedSeq};
 use super::story::{obj_ids, obj_kinds, obj_order, paras_to_delta};
@@ -392,8 +393,12 @@ pub fn capture_tables(
         return Err("스토리 개체 수가 문서와 다르다".into());
     }
     for (id, (pi, ci)) in objs.into_iter().zip(order) {
-        if let Control::Table(t) = &paras[pi].controls[ci] {
-            capture_table(st, t, id, keys, ids, sets, out)?;
+        match &paras[pi].controls[ci] {
+            Control::Table(t) => capture_table(st, t, id, keys, ids, sets, out)?,
+            c => {
+                let data = paras[pi].ctrl_data_records.get(ci).cloned().flatten();
+                capture_object(st, c, data.as_deref(), id, keys, out);
+            }
         }
     }
     Ok(())
@@ -695,6 +700,7 @@ pub fn table_keys(st: &HwpDoc, tid: u64, keys: &Keys, out: &mut BTreeSet<String>
     for &a in &lay.anchors {
         let story = cell_story(st, &cell_key(lay.rows[a.0], lay.cols[a.1]), keys);
         out.extend(used_keys(&story));
+        story_bins(st, &story, out);
         for (id, kind) in obj_kinds(&story) {
             if kind == "tbl" {
                 table_keys(st, id, keys, out);
@@ -757,16 +763,13 @@ impl Project<'_> {
         let keys = self.keys;
         let mut err = None;
         let r = reconcile(paras, before, after, keys, &mut |id| {
-            if kinds.get(&id).map(String::as_str) != Some("tbl") {
-                return None;
-            }
-            match self.new_table(id) {
-                Ok(t) => Some(Control::Table(Box::new(t))),
-                Err(e) => {
-                    err = Some(e);
-                    None
-                }
-            }
+            let made = if kinds.get(&id).map(String::as_str) == Some("tbl") {
+                self.new_table(id)
+                    .map(|t| (Control::Table(Box::new(t)), None))
+            } else {
+                make(self.st, id, keys)
+            };
+            made.map_err(|e| err = Some(e)).ok()
         });
         match (r, err) {
             (_, Some(e)) => Err(e),

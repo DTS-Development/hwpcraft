@@ -127,8 +127,8 @@ impl<'a> Keys<'a> {
         }
     }
 
-    /// bin 참조(1부터, 0 = 없음) -> 바이트 해시 열쇠.
-    fn bin_ref(&self, id: u16) -> Value {
+    /// bin 참조(1부터, 0 = 없음) -> 바이트 해시 열쇠(내용이 없는 참조는 번호 그대로).
+    pub(crate) fn bin_ref(&self, id: u16) -> Value {
         if id == 0 {
             return Value::Null;
         }
@@ -149,6 +149,19 @@ impl<'a> Keys<'a> {
         };
         self.memo.borrow_mut().bins.insert(id, v.clone());
         v
+    }
+
+    /// bin 열쇠의 이 문서 참조 번호(1부터).
+    pub(crate) fn find_bin(&self, key: &str) -> Option<u16> {
+        (1..=self.bins.len().max(self.info.bin_data_list.len()))
+            .filter_map(|i| u16::try_from(i).ok())
+            .find(|&id| self.bin_ref(id).as_str() == Some(key))
+    }
+
+    /// bin 참조의 (확장자, 바이트).
+    pub(crate) fn bin_payload(&self, id: u16) -> Option<(String, Vec<u8>)> {
+        let c = &self.bins[crate::model::bin_data::content_index(self.bins, id)?];
+        Some((c.extension.clone(), c.data.load_shared().to_vec()))
     }
 
     /// 0부터 세는 참조.
@@ -608,13 +621,7 @@ pub fn intern(
 
 /// bin 열쇠의 이 문서 참조 번호(1부터).
 fn find_bin(doc: &Document, key: &str) -> Option<u16> {
-    let keys = Keys::new(doc);
-    (1..=doc
-        .bin_data_content
-        .len()
-        .max(doc.doc_info.bin_data_list.len()))
-        .filter_map(|i| u16::try_from(i).ok())
-        .find(|&id| keys.bin_ref(id).as_str() == Some(key))
+    Keys::new(doc).find_bin(key)
 }
 
 /// 상태의 스타일 정의(`sty:<이름>`)를 문서 스타일 표에 맞춘다(있으면 고치고 없으면 붙인다).

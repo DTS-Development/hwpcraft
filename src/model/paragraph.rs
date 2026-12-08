@@ -1178,6 +1178,38 @@ impl Paragraph {
         self.shift_for_control_slot_insert(char_offset);
     }
 
+    /// 누름틀 범위를 통째로 바꾸고 원시 갭을 `positions`(컨트롤마다 앞에 놓일 글자 번호) 배치로
+    /// 다시 맞춘다. 동시 편집 반영이 상태의 범위로 문단을 맞출 때 쓴다.
+    pub(crate) fn set_field_ranges(&mut self, ranges: Vec<FieldRange>, positions: &[usize]) {
+        self.field_ranges = ranges;
+        self.rebuild_char_offsets(positions);
+        self.control_mask =
+            Self::compute_control_mask_for(&self.text, &self.controls, &self.field_ranges);
+    }
+
+    /// 누름틀 범위를 가진 컨트롤을 범위·끝 자리와 함께 뺀다(시작 자리만 빼는 `remove_control`과
+    /// 달리 끝 자리도 걷는다). 이 컨트롤을 품던 다른 누름틀의 안쪽 슬롯 수도 줄인다.
+    pub(crate) fn remove_ranged_control(&mut self, control_idx: usize) -> Control {
+        let mut positions = self.control_text_positions();
+        self.field_ranges
+            .retain(|range| range.control_idx != control_idx);
+        for range in &mut self.field_ranges {
+            if range.control_idx < control_idx
+                && control_idx <= range.control_idx + range.inner_slot_count
+            {
+                range.inner_slot_count -= 1;
+            }
+        }
+        if control_idx < positions.len() {
+            positions.remove(control_idx);
+        }
+        let removed = self.remove_control_entry(control_idx);
+        self.rebuild_char_offsets(&positions);
+        self.control_mask =
+            Self::compute_control_mask_for(&self.text, &self.controls, &self.field_ranges);
+        removed
+    }
+
     /// 인라인 컨트롤 하나를 `controls[control_idx]`, 글자 위치 `char_offset`에 넣는다
     /// (각주 삽입과 같은 순서: 자리 밀기 → 글자 수·마스크). 동시 편집 반영이 쓴다.
     pub(crate) fn insert_control_at(
