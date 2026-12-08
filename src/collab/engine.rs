@@ -14,9 +14,11 @@ use super::formats::{ensure_key, intern, sync_styles, Keys, Tbl, STY_PREFIX};
 use super::reconcile::{reconcile, Changed};
 use super::state::{text_op, HwpDoc, HwpOp, IdGen, KeyedSeq};
 use super::story::{paras_to_delta, K_CHAR, K_PARA};
+use super::table::capture_tables;
 use crate::document_core::DocumentCore;
 use crate::model::control::Control;
 use crate::model::document::Document;
+use crate::model::paragraph::Paragraph;
 
 /// 구역 목록 키.
 pub const SECS: &str = "secs";
@@ -26,7 +28,10 @@ pub fn body_key(sec_id: u64) -> String {
 }
 
 /// 문서의 처음 상태. 구역·개체 id는 `ids`에서 문서 순서로 받는다(같은 문서·같은 `ids`면 어느 쪽이 열어도 같다).
-pub fn open_state(core: &DocumentCore, ids: &mut dyn IdGen) -> Result<HwpDoc, String> {
+/// 열기 전에 문서를 저장본 모습으로 맞춘다([`DocumentCore::settle_grown_table_heights`]).
+pub fn open_state(core: &mut DocumentCore, ids: &mut dyn IdGen) -> Result<HwpDoc, String> {
+    core.settle_grown_table_heights();
+    let core = &*core;
     let mut st = HwpDoc::default();
     let keys = Keys::new(&core.document);
     let fmt = &keys;
@@ -88,6 +93,27 @@ pub fn open_state(core: &DocumentCore, ids: &mut dyn IdGen) -> Result<HwpDoc, St
         st.apply(&HwpOp::Reg(RegOp::set(k, v)))
             .map_err(|e| e.to_string())?;
     }
+    // 표 속은 본문 개체 id 다음에 문서 순서로 id를 받는다.
+    let mut inner = Vec::new();
+    let mut sets = Vec::new();
+    for (sec, sid) in core.document.sections.iter().zip(st.seq_ids(SECS)) {
+        let story = st.story(&body_key(sid));
+        capture_tables(
+            &st,
+            &sec.paragraphs,
+            &story,
+            &keys,
+            ids,
+            &mut sets,
+            &mut inner,
+        )?;
+    }
+    if !sets.is_empty() {
+        return Err(format!("열지 않은 서식 열쇠 {}", sets[0].0));
+    }
+    for op in &inner {
+        st.apply(op).map_err(|e| e.to_string())?;
+    }
     Ok(st)
 }
 
@@ -111,7 +137,7 @@ fn style_sets(st: &HwpDoc, keys: &Keys, out: &mut Vec<(String, Value)>) -> Resul
 }
 
 /// 스토리 변경이 쓰는 서식 열쇠(글자·문단 모양).
-fn used_keys(d: &Delta) -> BTreeSet<String> {
+pub(super) fn used_keys(d: &Delta) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for op in d.ops() {
         let attrs = match op {
@@ -130,7 +156,7 @@ fn used_keys(d: &Delta) -> BTreeSet<String> {
 }
 
 /// 개체 id를 지운(`{"o":0,"k":종류}`) 스토리. 차분은 이 꼴끼리 내고, 새로 생긴 개체에만 id를 준다.
-fn erase_ids(d: &Delta) -> Delta {
+pub(super) fn erase_ids(d: &Delta) -> Delta {
     let mut out = Delta::new();
     for op in d.ops() {
         match op {
@@ -210,42 +236,71 @@ fn story_change(old: &Delta, now: &Delta) -> Delta {
     change
 }
 
+/// 스토리 하나: 상태 `old`와 문서 문단의 차이(새 개체에 id를 준 것, 없으면 `None`)와 바뀐 뒤 스토리.
+pub(super) fn story_diff(
+    old: &Delta,
+    paras: &[Paragraph],
+    keys: &Keys,
+    ids: &mut dyn IdGen,
+) -> Result<(Option<Delta>, Delta), String> {
+    let now = paras_to_delta(paras, keys, &mut |_, _, _| 0);
+    let change = story_change(&erase_ids(old), &now);
+    if change
+        .ops()
+        .iter()
+        .all(|op| matches!(op, Op::Retain { attrs: None, .. }))
+    {
+        return Ok((None, old.clone()));
+    }
+    let change = assign_ids(&change, ids)?;
+    let new = old.compose_checked(&change)?;
+    Ok((Some(change), new))
+}
+
 /// 문서가 상태에서 달라진 만큼을 op로 뽑아 상태에 적용하고 돌려준다(바뀐 게 없으면 빈 목록).
 pub fn capture(
     st: &mut HwpDoc,
-    core: &DocumentCore,
+    core: &mut DocumentCore,
     ids: &mut dyn IdGen,
 ) -> Result<Vec<HwpOp>, String> {
+    // 상태는 저장본과 같은 값을 싣는다: 저장할 때 키울 표 높이를 먼저 문서에 적는다.
+    core.settle_grown_table_heights();
+    let core = &*core;
     let secs = st.seq_ids(SECS);
     if secs.len() != core.document.sections.len() {
         return Err("구역 수 변경은 아직 동시 편집에 싣지 못한다".into());
     }
     let keys = Keys::new(&core.document);
-    let fmt = &keys;
     // 서식 열쇠·스타일 set은 그것을 쓰는 글 op보다 앞에 낸다(받는 쪽이 글을 맞출 때 값이 있어야 한다).
     let mut sets = Vec::new();
     style_sets(st, &keys, &mut sets)?;
+    // 표 속(행·열 목록, 칸 글·속성)은 그 표를 넣는 글 op보다 앞에 낸다.
+    let mut inner = Vec::new();
     let mut texts = Vec::new();
     for (sec, sid) in core.document.sections.iter().zip(secs) {
         let key = body_key(sid);
-        let now = paras_to_delta(&sec.paragraphs, fmt, &mut |_, _, _| 0);
-        let change = story_change(&erase_ids(&st.story(&key)), &now);
-        if change
-            .ops()
-            .iter()
-            .all(|op| matches!(op, Op::Retain { attrs: None, .. }))
-        {
-            continue;
+        let (change, story) = story_diff(&st.story(&key), &sec.paragraphs, &keys, ids)?;
+        capture_tables(
+            st,
+            &sec.paragraphs,
+            &story,
+            &keys,
+            ids,
+            &mut sets,
+            &mut inner,
+        )?;
+        if let Some(change) = change {
+            for k in used_keys(&change) {
+                ensure_key(&st.reg, &keys, &k, &mut sets)?;
+            }
+            texts.push(text_op(&key, change));
         }
-        for k in used_keys(&change) {
-            ensure_key(&st.reg, &keys, &k, &mut sets)?;
-        }
-        texts.push(text_op(&key, assign_ids(&change, ids)?));
     }
     let mut out: Vec<HwpOp> = sets
         .into_iter()
         .map(|(k, v)| HwpOp::Reg(RegOp::set(k, v)))
         .collect();
+    out.extend(inner);
     out.extend(texts);
     for op in &out {
         st.apply(op).map_err(|e| e.to_string())?;

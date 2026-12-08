@@ -1,0 +1,552 @@
+//! 표 동기화 (d단계).
+//!
+//! 표는 스토리 안의 개체 embed(`{"o":표 id,"k":"tbl"}`)이고 속은 구조로 싣는다(통째 LWW 금지).
+//! - 행·열 목록 `rows:<표>`·`cols:<표>`(seq, 행·열 id). 칸 = (행 id, 열 id).
+//! - 칸 글 스토리 `c:<행>.<열>`(앵커 칸만), 칸 속성 레지스터 `c:<행>.<열>:<이름>`(이름마다 LWW).
+//! - 표 속성 레지스터 `t:<표>:<이름>`(`p` 값 묶음, `obj` 개체 공통 속성, `z` 영역).
+//!
+//! 병합은 앵커 칸의 `span`(행 수, 열 수)이라 동시 행·열 삽입·삭제에도 표는 늘 직사각형이다. 실제 배치는
+//! [`Layout::of`]가 정한다: 행 우선으로 돌며 아직 덮이지 않은 자리가 앵커가 되고, span은 표 밖이나 이미
+//! 덮인 자리 앞에서 자른다. 투영(상태 → 문서)과 잡기(문서 → 상태)가 이 배치 하나를 같이 쓴다.
+
+use base64::Engine as _;
+use craft_collab_ot::reg::RegOp;
+use craft_collab_ot::seq::SeqOp;
+use craft_collab_ot::text::Delta;
+use serde::de::DeserializeOwned;
+use serde_json::{json, Value};
+
+use super::engine::{erase_ids, story_diff, used_keys};
+use super::formats::{ensure_key, Keys, Tbl};
+use super::state::{text_op, HwpDoc, HwpOp, IdGen, KeyedSeq};
+use super::story::{obj_ids, obj_order, paras_to_delta};
+use crate::model::control::Control;
+use crate::model::paragraph::Paragraph;
+use crate::model::raw_provenance::record_digest;
+use crate::model::table::{Cell, Table, TableZone};
+use crate::parser::control::parse_common_obj_attr;
+use crate::serializer::control::{cell_list_tail, table_ctrl_data, table_record_attr};
+
+const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+
+/// 속성이 없는 칸(동시 행·열 삽입이 만난 자리)의 너비·높이를 같은 열·행에서 못 찾을 때.
+pub const DEFAULT_SIZE: u32 = 1000;
+
+pub fn rows_key(t: u64) -> String {
+    format!("rows:{t}")
+}
+pub fn cols_key(t: u64) -> String {
+    format!("cols:{t}")
+}
+pub fn cell_key(r: u64, c: u64) -> String {
+    format!("c:{r}.{c}")
+}
+pub fn cell_reg(r: u64, c: u64, name: &str) -> String {
+    format!("c:{r}.{c}:{name}")
+}
+pub fn table_reg(t: u64, name: &str) -> String {
+    format!("t:{t}:{name}")
+}
+
+fn get<T: DeserializeOwned>(v: &Value) -> Result<T, String> {
+    serde_json::from_value(v.clone()).map_err(|e| format!("표 속성 값 {v}: {e}"))
+}
+
+// ───────────────────────────── 칸 속성 ─────────────────────────────
+
+/// 칸 속성 이름. `span`=[행 수, 열 수], `bf`=테두리/배경 열쇠.
+pub const CELL_PROPS: [&str; 13] = [
+    "span", "w", "h", "pad", "bf", "lhw", "dir", "wrap", "va", "inm", "hdr", "extra", "field",
+];
+
+pub fn cell_prop(c: &Cell, name: &str, keys: &Keys) -> Value {
+    match name {
+        "span" => json!([c.row_span, c.col_span]),
+        "w" => json!(c.width),
+        "h" => json!(c.height),
+        "pad" => json!([
+            c.padding.left,
+            c.padding.right,
+            c.padding.top,
+            c.padding.bottom
+        ]),
+        "bf" => keys.ref1(Tbl::Border, c.border_fill_id),
+        // 폭 참조·추가 바이트는 저장본이 쓰는 값(새 칸은 저장할 때 채운다).
+        "lhw" => json!(cell_list_tail(c).0),
+        "dir" => json!(c.text_direction),
+        "wrap" => json!(c.line_wrap),
+        "va" => json!(c.vertical_align),
+        "inm" => json!(c.apply_inner_margin),
+        "hdr" => json!(c.is_header),
+        "extra" => json!(B64.encode(cell_list_tail(c).1)),
+        "field" => json!(c.field_name),
+        _ => Value::Null,
+    }
+}
+
+/// 칸 속성을 문서 칸에 쓴다. `bf`는 부른 쪽이 이 문서 번호(`bf_id`)로 바꿔 준다.
+pub fn set_cell_prop(c: &mut Cell, name: &str, v: &Value, bf_id: u16) -> Result<(), String> {
+    match name {
+        "span" => {
+            let [rs, cs]: [u16; 2] = get(v)?;
+            c.row_span = rs.max(1);
+            c.col_span = cs.max(1);
+        }
+        "w" => c.width = get(v)?,
+        "h" => c.height = get(v)?,
+        "pad" => {
+            let [l, r, t, b]: [i16; 4] = get(v)?;
+            c.padding.left = l;
+            c.padding.right = r;
+            c.padding.top = t;
+            c.padding.bottom = b;
+        }
+        "bf" => c.border_fill_id = bf_id,
+        "lhw" => c.list_header_width_ref = get(v)?,
+        "dir" => c.text_direction = get(v)?,
+        "wrap" => c.line_wrap = get(v)?,
+        "va" => c.vertical_align = get(v)?,
+        "inm" => c.apply_inner_margin = get(v)?,
+        "hdr" => c.is_header = get(v)?,
+        "extra" => {
+            c.raw_list_extra = B64
+                .decode(v.as_str().unwrap_or_default())
+                .map_err(|e| e.to_string())?
+        }
+        "field" => c.field_name = get(v)?,
+        _ => return Err(format!("모르는 칸 속성 {name}")),
+    }
+    Ok(())
+}
+
+// ───────────────────────────── 표 속성 ─────────────────────────────
+
+/// 표 속성 이름: `p` 값 묶음, `obj` 개체 공통 속성(저장본 CTRL_HEADER 자료), `z` 영역.
+/// `attr`·바깥 여백은 파서처럼 `obj`에서 나오므로 따로 싣지 않는다.
+pub const TABLE_PROPS: [&str; 3] = ["p", "obj", "z"];
+
+pub fn table_prop(t: &Table, name: &str, keys: &Keys) -> Value {
+    match name {
+        "p" => json!({
+            "sp": t.cell_spacing,
+            "pad": [t.padding.left, t.padding.right, t.padding.top, t.padding.bottom],
+            "bf": keys.ref1(Tbl::Border, t.border_fill_id),
+            "pb": t.page_break,
+            "rh": t.repeat_header,
+            "ra": table_record_attr(t),
+            "rx": B64.encode(&t.raw_table_record_extra),
+        }),
+        "obj" => json!({
+            "rec": B64.encode(table_ctrl_data(t)),
+        }),
+        "z" => Value::Array(
+            t.zones
+                .iter()
+                .map(|z| {
+                    json!([
+                        z.start_col,
+                        z.start_row,
+                        z.end_col,
+                        z.end_row,
+                        keys.ref1(Tbl::Border, z.border_fill_id)
+                    ])
+                })
+                .collect(),
+        ),
+        _ => Value::Null,
+    }
+}
+
+/// 표 속성을 문서 표에 쓴다. 값 안의 테두리 열쇠는 `bf_id`로 이 문서 번호로 바꾼다.
+pub fn set_table_prop(
+    t: &mut Table,
+    name: &str,
+    v: &Value,
+    bf_id: &mut dyn FnMut(&Value) -> Result<u16, String>,
+) -> Result<(), String> {
+    match name {
+        "p" => {
+            t.cell_spacing = get(&v["sp"])?;
+            let [l, r, tp, b]: [i16; 4] = get(&v["pad"])?;
+            t.padding.left = l;
+            t.padding.right = r;
+            t.padding.top = tp;
+            t.padding.bottom = b;
+            t.border_fill_id = bf_id(&v["bf"])?;
+            t.page_break = get(&v["pb"])?;
+            t.repeat_header = get(&v["rh"])?;
+            t.raw_table_record_attr = get(&v["ra"])?;
+            t.raw_table_record_extra = B64
+                .decode(v["rx"].as_str().unwrap_or_default())
+                .map_err(|e| e.to_string())?;
+        }
+        "obj" => {
+            let rec = B64
+                .decode(v["rec"].as_str().unwrap_or_default())
+                .map_err(|e| e.to_string())?;
+            // 파서(parse_table_control)와 같이 풀고, 원본 자료는 봉인해 둔다(뒤 편집이 `common`을
+            // 바꾸면 저장 때 원본 대신 새로 짠다).
+            t.common = parse_common_obj_attr(&rec);
+            t.attr = t.common.attr;
+            if rec.len() >= 32 {
+                let at = |i: usize| i16::from_le_bytes([rec[i], rec[i + 1]]);
+                t.outer_margin_left = at(24);
+                t.outer_margin_right = at(26);
+                t.outer_margin_top = at(28);
+                t.outer_margin_bottom = at(30);
+            }
+            t.raw_ctrl_seal = Some(record_digest(&t.common));
+            t.raw_ctrl_data = rec;
+        }
+        "z" => {
+            let zs: Vec<Value> = get(v)?;
+            t.zones = zs
+                .iter()
+                .map(|z| {
+                    Ok(TableZone {
+                        start_col: get(&z[0])?,
+                        start_row: get(&z[1])?,
+                        end_col: get(&z[2])?,
+                        end_row: get(&z[3])?,
+                        border_fill_id: bf_id(&z[4])?,
+                    })
+                })
+                .collect::<Result<_, String>>()?;
+        }
+        _ => return Err(format!("모르는 표 속성 {name}")),
+    }
+    Ok(())
+}
+
+/// 표 속성 값 안의 서식 열쇠(테두리/배경).
+fn prop_keys(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) if s.starts_with("bf.") => out.push(s.clone()),
+        Value::Array(a) => a.iter().for_each(|x| prop_keys(x, out)),
+        Value::Object(m) => m.values().for_each(|x| prop_keys(x, out)),
+        _ => {}
+    }
+}
+
+// ───────────────────────────── 배치 ─────────────────────────────
+
+/// 앵커 칸: (행 색인, 열 색인, 행 수, 열 수).
+pub type Anchor = (usize, usize, usize, usize);
+
+/// 상태가 정하는 표 배치.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Layout {
+    pub rows: Vec<u64>,
+    pub cols: Vec<u64>,
+    /// 행 우선 차례.
+    pub anchors: Vec<Anchor>,
+}
+
+impl Layout {
+    pub fn of(st: &HwpDoc, t: u64) -> Layout {
+        let rows = st.seq_ids(&rows_key(t));
+        let cols = st.seq_ids(&cols_key(t));
+        let (nr, nc) = (rows.len(), cols.len());
+        let mut covered = vec![false; nr * nc];
+        let mut anchors = Vec::new();
+        for r in 0..nr {
+            for c in 0..nc {
+                if covered[r * nc + c] {
+                    continue;
+                }
+                let [rs, cs]: [usize; 2] = st
+                    .reg
+                    .0
+                    .get(&cell_reg(rows[r], cols[c], "span"))
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or([1, 1]);
+                let mut w = 1;
+                while w < cs.min(nc - c) && !covered[r * nc + c + w] {
+                    w += 1;
+                }
+                let mut h = 1;
+                while h < rs.min(nr - r) && (c..c + w).all(|x| !covered[(r + h) * nc + x]) {
+                    h += 1;
+                }
+                for y in r..r + h {
+                    for x in c..c + w {
+                        covered[y * nc + x] = true;
+                    }
+                }
+                anchors.push((r, c, h, w));
+            }
+        }
+        Layout {
+            rows,
+            cols,
+            anchors,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty() || self.cols.is_empty()
+    }
+
+    /// (행 id, 열 id)가 앵커인 배치 칸.
+    pub fn anchor_of(&self, rid: u64, cid: u64) -> Option<Anchor> {
+        let r = self.rows.iter().position(|&x| x == rid)?;
+        let c = self.cols.iter().position(|&x| x == cid)?;
+        self.anchors
+            .iter()
+            .copied()
+            .find(|&(ar, ac, ..)| ar == r && ac == c)
+    }
+
+    /// 앵커 칸의 실제 속성: 배치가 정한 span, 레지스터, 없으면 같은 열(너비)·행(높이)의 첫 값, 기본값.
+    pub fn prop(&self, st: &HwpDoc, a: Anchor, name: &str, keys: &Keys) -> Value {
+        let (r, c, rs, cs) = a;
+        if name == "span" {
+            return json!([rs, cs]);
+        }
+        let (rid, cid) = (self.rows[r], self.cols[c]);
+        if let Some(v) = st.reg.0.get(&cell_reg(rid, cid, name)) {
+            return v.clone();
+        }
+        let near = |same: &dyn Fn(&Anchor) -> bool| {
+            self.anchors
+                .iter()
+                .filter(|x| same(x))
+                .find_map(|x| {
+                    st.reg
+                        .0
+                        .get(&cell_reg(self.rows[x.0], self.cols[x.1], name))
+                        .cloned()
+                })
+                .unwrap_or(json!(DEFAULT_SIZE))
+        };
+        match name {
+            "w" => near(&|x| x.1 == c && x.3 == 1),
+            "h" => near(&|x| x.0 == r && x.2 == 1),
+            _ => cell_prop(&Cell::default(), name, keys),
+        }
+    }
+}
+
+// ───────────────────────────── 잡기 ─────────────────────────────
+
+/// 두 서명 목록의 최장 공통 부분열 짝: `a[i]`에 맞는 `b` 색인.
+fn align<S: PartialEq>(a: &[S], b: &[S]) -> Vec<Option<usize>> {
+    let (n, m) = (a.len(), b.len());
+    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if a[i] == b[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+    let mut out = vec![None; n];
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if a[i] == b[j] {
+            out[i] = Some(j);
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+
+/// 스토리 `story`(상태, 바뀐 뒤)의 개체와 문서 문단 `paras`의 개체를 차례로 짝지어 표 속을 잡는다.
+pub fn capture_tables(
+    st: &HwpDoc,
+    paras: &[Paragraph],
+    story: &Delta,
+    keys: &Keys,
+    ids: &mut dyn IdGen,
+    sets: &mut Vec<(String, Value)>,
+    out: &mut Vec<HwpOp>,
+) -> Result<(), String> {
+    let objs = obj_ids(story);
+    let order = obj_order(paras);
+    if objs.len() != order.len() {
+        return Err("스토리 개체 수가 문서와 다르다".into());
+    }
+    for (id, (pi, ci)) in objs.into_iter().zip(order) {
+        if let Control::Table(t) = &paras[pi].controls[ci] {
+            capture_table(st, t, id, keys, ids, sets, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// 칸 글 서명(개체 id를 지운 스토리 JSON)과 span.
+type Sig = Vec<(String, u16, u16)>;
+
+fn story_sig(d: &Delta) -> String {
+    serde_json::to_string(&erase_ids(d)).unwrap_or_default()
+}
+
+fn seq_op(key: String, op: SeqOp) -> HwpOp {
+    HwpOp::Seq(KeyedSeq { key, op })
+}
+
+/// 문서 행(열) 차례 -> 상태 행(열) id. 수가 같으면 그대로, 다르면 서명 LCS(`None`은 새 행).
+/// 상태에서 사라질 행은 지우기 op, 새 행은 id를 받아 넣기 op로 `out`에 낸다.
+fn match_ids(
+    key: String,
+    old: &[u64],
+    doc_sigs: &[Sig],
+    st_sigs: &[Sig],
+    fresh: bool,
+    ids: &mut dyn IdGen,
+    out: &mut Vec<HwpOp>,
+) -> Result<Vec<u64>, String> {
+    let map: Vec<Option<usize>> = if fresh {
+        vec![None; doc_sigs.len()]
+    } else if doc_sigs.len() == old.len() {
+        (0..old.len()).map(Some).collect()
+    } else {
+        align(doc_sigs, st_sigs)
+    };
+    let kept: Vec<bool> = (0..old.len()).map(|j| map.contains(&Some(j))).collect();
+    for j in (0..old.len()).rev() {
+        if !kept[j] {
+            out.push(seq_op(key.clone(), SeqOp::Del { i: j, id: old[j] }));
+        }
+    }
+    let mut now = Vec::with_capacity(map.len());
+    for (i, m) in map.iter().enumerate() {
+        let id = match m {
+            Some(j) => old[*j],
+            None => {
+                let id = ids.next_id().ok_or("id가 모자란다")?;
+                out.push(seq_op(
+                    key.clone(),
+                    SeqOp::Ins {
+                        i,
+                        id,
+                        v: json!({}),
+                    },
+                ));
+                id
+            }
+        };
+        now.push(id);
+    }
+    Ok(now)
+}
+
+fn capture_table(
+    st: &HwpDoc,
+    t: &Table,
+    tid: u64,
+    keys: &Keys,
+    ids: &mut dyn IdGen,
+    sets: &mut Vec<(String, Value)>,
+    out: &mut Vec<HwpOp>,
+) -> Result<(), String> {
+    if t.caption.is_some() {
+        return Err("표 캡션은 아직 동기화하지 않는다".into());
+    }
+    let lay = Layout::of(st, tid);
+    let (nr, nc) = (t.row_count as usize, t.col_count as usize);
+    // 행·열 서명: 그 행(열)에 앵커가 있는 칸들의 글과 span.
+    let doc_sig = |row: bool, i: usize| -> Sig {
+        t.cells
+            .iter()
+            .filter(|c| (if row { c.row } else { c.col }) as usize == i)
+            .map(|c| {
+                let d = paras_to_delta(&c.paragraphs, keys, &mut |_, _, _| 0);
+                (story_sig(&d), c.row_span, c.col_span)
+            })
+            .collect()
+    };
+    let st_sig = |row: bool, i: usize| -> Sig {
+        lay.anchors
+            .iter()
+            .filter(|a| (if row { a.0 } else { a.1 }) == i)
+            .map(|a| {
+                let d = st.story(&cell_key(lay.rows[a.0], lay.cols[a.1]));
+                (story_sig(&d), a.2 as u16, a.3 as u16)
+            })
+            .collect()
+    };
+    let rows_differ = nr != lay.rows.len();
+    let cols_differ = nc != lay.cols.len();
+    // 행·열 수가 둘 다 바뀌면(한 번의 잡기에서는 드물다) 짝을 짓지 않고 새로 싣는다.
+    let fresh = rows_differ && cols_differ;
+    let sigs = |row: bool, n: usize, f: &dyn Fn(bool, usize) -> Sig| -> Vec<Sig> {
+        if (row && rows_differ || !row && cols_differ) && !fresh {
+            (0..n).map(|i| f(row, i)).collect()
+        } else {
+            vec![Vec::new(); n]
+        }
+    };
+    let rows = match_ids(
+        rows_key(tid),
+        &lay.rows,
+        &sigs(true, nr, &doc_sig),
+        &sigs(true, lay.rows.len(), &st_sig),
+        fresh,
+        ids,
+        out,
+    )?;
+    let cols = match_ids(
+        cols_key(tid),
+        &lay.cols,
+        &sigs(false, nc, &doc_sig),
+        &sigs(false, lay.cols.len(), &st_sig),
+        fresh,
+        ids,
+        out,
+    )?;
+    for cell in &t.cells {
+        let (Some(&rid), Some(&cid)) = (rows.get(cell.row as usize), cols.get(cell.col as usize))
+        else {
+            return Err("칸 자리가 표 밖이다".into());
+        };
+        let key = cell_key(rid, cid);
+        let (change, story) = story_diff(&st.story(&key), &cell.paragraphs, keys, ids)?;
+        capture_tables(st, &cell.paragraphs, &story, keys, ids, sets, out)?;
+        if let Some(change) = change {
+            for k in used_keys(&change) {
+                ensure_key(&st.reg, keys, &k, sets)?;
+            }
+            out.push(text_op(&key, change));
+        }
+        let before = lay.anchor_of(rid, cid);
+        for name in CELL_PROPS {
+            let v = cell_prop(cell, name, keys);
+            let cur = match before {
+                Some(a) => Some(lay.prop(st, a, name, keys)),
+                None => st.reg.0.get(&cell_reg(rid, cid, name)).cloned(),
+            };
+            if cur.as_ref() != Some(&v) {
+                let mut ks = Vec::new();
+                prop_keys(&v, &mut ks);
+                for k in ks {
+                    ensure_key(&st.reg, keys, &k, sets)?;
+                }
+                out.push(HwpOp::Reg(RegOp::set(cell_reg(rid, cid, name), v)));
+            }
+        }
+    }
+    for name in TABLE_PROPS {
+        let v = table_prop(t, name, keys);
+        let rk = table_reg(tid, name);
+        if st.reg.0.get(&rk) != Some(&v) {
+            let mut ks = Vec::new();
+            prop_keys(&v, &mut ks);
+            for k in ks {
+                ensure_key(&st.reg, keys, &k, sets)?;
+            }
+            out.push(HwpOp::Reg(RegOp::set(rk, v)));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

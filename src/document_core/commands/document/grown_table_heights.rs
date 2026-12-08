@@ -148,7 +148,16 @@ impl DocumentCore {
 
 /// `grown_table_heights`와 같은 순서로 저장 사본의 표 높이를 키운다.
 pub(super) fn apply_grown_table_heights(document: &mut Document, heights: &[Option<u32>]) {
-    fn walk(paragraphs: &mut [Paragraph], heights: &mut std::slice::Iter<'_, Option<u32>>) {
+    apply_by_section(document, heights);
+}
+
+/// 표 높이를 키우고 바뀐 구역 번호를 돌려준다.
+fn apply_by_section(document: &mut Document, heights: &[Option<u32>]) -> Vec<usize> {
+    fn walk(
+        paragraphs: &mut [Paragraph],
+        heights: &mut std::slice::Iter<'_, Option<u32>>,
+        changed: &mut bool,
+    ) {
         for paragraph in paragraphs {
             for control in &mut paragraph.controls {
                 let Control::Table(table) = control else {
@@ -156,15 +165,38 @@ pub(super) fn apply_grown_table_heights(document: &mut Document, heights: &[Opti
                 };
                 if let Some(Some(height)) = heights.next() {
                     table.sync_ctrl_height(*height);
+                    *changed = true;
                 }
                 for cell in &mut table.cells {
-                    walk(&mut cell.paragraphs, heights);
+                    walk(&mut cell.paragraphs, heights, changed);
                 }
             }
         }
     }
     let mut heights = heights.iter();
-    for section in &mut document.sections {
-        walk(&mut section.paragraphs, &mut heights);
+    let mut out = Vec::new();
+    for (si, section) in document.sections.iter_mut().enumerate() {
+        let mut changed = false;
+        walk(&mut section.paragraphs, &mut heights, &mut changed);
+        if changed {
+            out.push(si);
+        }
+    }
+    out
+}
+
+impl DocumentCore {
+    /// 동시 편집: 저장할 때 키울 표 높이를 살아 있는 문서에도 적는다. 그러면 문서가 저장→다시 열기
+    /// 모습과 같아져, 동기화 상태(저장본과 같은 값)가 사이트마다 같은 높이를 싣는다. 바뀐 구역은
+    /// 다시 조판한다(다시 열기와 같은 배치).
+    pub(crate) fn settle_grown_table_heights(&mut self) {
+        let heights = self.grown_table_heights();
+        if heights.iter().all(Option::is_none) {
+            return;
+        }
+        for si in apply_by_section(&mut self.document, &heights) {
+            self.document.sections[si].raw_stream = None;
+            self.rebuild_section(si);
+        }
     }
 }

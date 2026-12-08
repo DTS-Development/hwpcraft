@@ -44,8 +44,8 @@ struct Site {
 
 impl Site {
     fn new(n: u64) -> Self {
-        let core = base();
-        let st = open_state(&core, &mut Counter(0)).unwrap();
+        let mut core = base();
+        let st = open_state(&mut core, &mut Counter(0)).unwrap();
         Site {
             core,
             st,
@@ -56,7 +56,7 @@ impl Site {
     }
 
     fn capture(&mut self) -> Vec<HwpOp> {
-        capture(&mut self.st, &self.core, &mut self.ids).unwrap()
+        capture(&mut self.st, &mut self.core, &mut self.ids).unwrap()
     }
 }
 
@@ -245,10 +245,10 @@ fn exported_matches_state(s: &mut Site, seed: u64) {
         .core
         .export_hwp_native()
         .unwrap_or_else(|e| panic!("seed {seed}: 저장 {e}"));
-    let again =
+    let mut again =
         DocumentCore::from_bytes(&bytes).unwrap_or_else(|e| panic!("seed {seed}: 다시 열기 {e}"));
     let mut st = s.st.clone();
-    let ops = capture(&mut st, &again, &mut Counter(9_000_000_000)).unwrap();
+    let ops = capture(&mut st, &mut again, &mut Counter(9_000_000_000)).unwrap();
     assert!(
         ops.is_empty(),
         "seed {seed}: 저장본이 상태와 다르다 {ops:?}"

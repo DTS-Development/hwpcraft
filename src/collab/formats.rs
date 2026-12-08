@@ -160,7 +160,7 @@ impl<'a> Keys<'a> {
     }
 
     /// 1부터 세는 참조(0 = 없음).
-    fn ref1(&self, t: Tbl, id: u16) -> Value {
+    pub(crate) fn ref1(&self, t: Tbl, id: u16) -> Value {
         if id == 0 {
             return Value::Null;
         }

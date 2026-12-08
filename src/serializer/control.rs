@@ -894,7 +894,7 @@ fn try_serialize_table<S: crate::storage::Storage>(
 /// `setTableProperties` 로 바꾼 두 값이 저장·재파싱 뒤 원래 값으로 돌아간다.
 /// bit 0-1 은 파서가 원본에서 읽은 값과 IR 이 다를 때만 덮는다(비표준 값 3 무손실).
 /// 원본이 없으면(0) IR 에서 재구성하는 것과 같다.
-fn table_record_attr(table: &Table) -> u32 {
+pub(crate) fn table_record_attr(table: &Table) -> u32 {
     let raw = table.raw_table_record_attr;
     let raw_page_break = match raw & 0x03 {
         1 | 3 => TablePageBreak::CellBreak,
@@ -2553,8 +2553,39 @@ const COMMON_ATTR_SEMANTIC_MASK: u32 = 0x01            // treat_as_char
     | crate::model::shape::ObjectNumberingType::HWP5_ATTR_MASK // numbering_type (bit 26-27)
     | (1 << 28); // hwp5_gen_shape_attr_bit28
 
-fn serialize_common_obj_attr(common: &CommonObjAttr) -> Vec<u8> {
+pub(crate) fn serialize_common_obj_attr(common: &CommonObjAttr) -> Vec<u8> {
     plain_control_payload(ControlPayload::Common(common))
+}
+
+/// 저장본에 쓰일 표 CTRL_HEADER 자료(`try_serialize_table`과 같은 선택). 동시 편집 상태가 저장본과
+/// 같은 값을 싣는 데 쓴다.
+pub(crate) fn table_ctrl_data(table: &Table) -> Vec<u8> {
+    let raw_permitted = table
+        .raw_ctrl_seal
+        .is_none_or(|sealed| sealed == crate::model::raw_provenance::record_digest(&table.common));
+    if !table.raw_ctrl_data.is_empty() && raw_permitted {
+        apply_caption_attr_bit(&table.raw_ctrl_data, table.caption.is_some())
+    } else {
+        apply_caption_attr_bit(
+            &serialize_common_obj_attr(&table.common),
+            table.caption.is_some(),
+        )
+    }
+}
+
+/// 저장본에 쓰일 칸 LIST_HEADER 폭 참조와 추가 바이트(`write_cell_list`와 같은 선택).
+pub(crate) fn cell_list_tail(cell: &Cell) -> (u16, Vec<u8>) {
+    let width_ref = if cell.list_header_width_ref == 0 && cell.raw_list_extra.is_empty() {
+        0x0400
+    } else {
+        cell.list_header_width_ref
+    };
+    let extra = if !cell.raw_list_extra.is_empty() && raw_cell_field_name_matches(cell) {
+        cell.raw_list_extra.clone()
+    } else {
+        build_cell_list_extra(cell)
+    };
+    (width_ref, extra)
 }
 
 fn write_serialize_common_obj_attr<W: std::io::Write>(

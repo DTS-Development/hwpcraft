@@ -8,6 +8,7 @@
 
 pub mod engine;
 pub mod formats;
+pub mod table;
 pub mod reconcile;
 pub mod state;
 pub mod story;

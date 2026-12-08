@@ -165,6 +165,31 @@ fn one(key: &str, v: Value) -> Attrs {
     a
 }
 
+/// 스토리 개체의 (글자 위치, controls 색인)을 스토리에 나오는 차례로.
+fn obj_places(p: &Paragraph, n: usize) -> Vec<(usize, usize)> {
+    let positions = p.control_text_positions();
+    let mut objs: Vec<(usize, usize)> = story_controls(p)
+        .into_iter()
+        .map(|ci| (positions.get(ci).copied().unwrap_or(n).min(n), ci))
+        .collect();
+    // 같은 위치면 controls 순서(안정 정렬).
+    objs.sort_by_key(|&(pos, _)| pos);
+    objs
+}
+
+/// 문단 목록의 스토리 개체 (문단, controls 색인)을 스토리 embed 차례로.
+pub fn obj_order(paras: &[Paragraph]) -> Vec<(usize, usize)> {
+    paras
+        .iter()
+        .enumerate()
+        .flat_map(|(pi, p)| {
+            obj_places(p, p.text.chars().count())
+                .into_iter()
+                .map(move |(_, ci)| (pi, ci))
+        })
+        .collect()
+}
+
 /// 문단 하나를 원자로. `obj_id(ci, 개체)`가 스토리 개체의 id를 정한다(문서 순서로 불린다).
 pub fn para_atoms(
     p: &Paragraph,
@@ -172,22 +197,7 @@ pub fn para_atoms(
     obj_id: &mut dyn FnMut(usize, &Control) -> u64,
 ) -> Vec<Atom> {
     let chars: Vec<char> = p.text.chars().collect();
-    let positions = p.control_text_positions();
-    let mut objs: Vec<(usize, usize)> = story_controls(p)
-        .into_iter()
-        .map(|ci| {
-            (
-                positions
-                    .get(ci)
-                    .copied()
-                    .unwrap_or(chars.len())
-                    .min(chars.len()),
-                ci,
-            )
-        })
-        .collect();
-    // 같은 위치면 controls 순서(안정 정렬).
-    objs.sort_by_key(|&(pos, _)| pos);
+    let objs = obj_places(p, chars.len());
 
     let mut out = Vec::with_capacity(chars.len() + objs.len() + 1);
     let mut oi = 0;
