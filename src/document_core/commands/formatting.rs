@@ -2650,10 +2650,8 @@ impl DocumentCore {
         if all_false {
             // 모두 false → 기존 PageHide 제거
             if let Some(idx) = existing_idx {
-                para.controls.remove(idx);
-                if idx < para.ctrl_data_records.len() {
-                    para.ctrl_data_records.remove(idx);
-                }
+                // 자리(8유닛)·누름틀 범위 번호도 함께 뺀다.
+                para.remove_control(idx);
                 para.forget_para_text_if_emptied();
             }
         } else {
@@ -2669,9 +2667,8 @@ impl DocumentCore {
                 // 기존 컨트롤 갱신
                 para.controls[idx] = Control::PageHide(ph);
             } else {
-                // 새 컨트롤 삽입 (문단 맨 앞)
-                para.controls.insert(0, Control::PageHide(ph));
-                para.ctrl_data_records.insert(0, None);
+                // 새 컨트롤 삽입 (문단 맨 앞). 자리(8유닛)·글자 수·누름틀 범위 번호도 함께 민다.
+                para.insert_control_at(0, 0, Control::PageHide(ph), None);
             }
         }
 

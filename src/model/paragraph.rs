@@ -1420,28 +1420,9 @@ impl Paragraph {
     /// 형광펜 표지를 모두 8유닛 당기고, 뒤 누름틀 범위의 컨트롤 번호도 하나씩 줄인다.
     /// 종전에는 경로마다 `char_offsets` 만 당겨 개체 뒤 글자모양 경계가 8유닛 뒤에 남았다.
     pub(crate) fn remove_control(&mut self, control_idx: usize) -> Control {
-        // serialize_para_text 와 같은 순서로 control_idx 번째 컨트롤의 자리를 찾는다.
-        let text_chars: Vec<char> = self.text.chars().collect();
-        let mut ci = 0usize;
-        let mut prev_end: u32 = 0;
-        let mut slot_start: Option<u32> = None;
-        'outer: for (i, &ch) in text_chars.iter().enumerate() {
-            let offset = self.char_offsets.get(i).copied().unwrap_or(prev_end);
-            while prev_end + CTRL_CHAR_CODE_UNITS <= offset && ci < self.controls.len() {
-                if ci == control_idx {
-                    slot_start = Some(prev_end);
-                    break 'outer;
-                }
-                ci += 1;
-                prev_end += CTRL_CHAR_CODE_UNITS;
-            }
-            prev_end = offset + Self::char_stream_len(ch);
-        }
-        // 텍스트 뒤에 놓인 컨트롤
-        if slot_start.is_none() && control_idx >= ci {
-            slot_start = Some(prev_end + (control_idx - ci) as u32 * CTRL_CHAR_CODE_UNITS);
-        }
-        if let Some(start) = slot_start {
+        // 자리는 필드 끝 같은 부수 슬롯을 건너뛰는 공용 결과로 찾는다(손으로 세면 빈 누름틀
+        // 끝 자리를 이 컨트롤 자리로 잘못 걷어낸다).
+        if let Some(&start) = self.control_utf16_positions().get(control_idx) {
             self.remove_stream_slot(start, true);
         }
         self.remove_control_entry(control_idx)

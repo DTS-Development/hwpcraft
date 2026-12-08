@@ -1681,3 +1681,57 @@ fn shift_for_inline_control_insert_leaves_earlier_lines_alone() {
     assert_eq!(para.line_segs[1].text_start, 4);
     assert_eq!(para.line_segs[2].text_start, 16);
 }
+
+/// 빈 링크(글자를 다 지워 끝 자리만 남은 누름틀) 뒤의 개체를 지우면 그 개체 자리를 지운다. 같은 자리의
+/// 누름틀 끝 슬롯을 지우면 앞 글자가 당겨지고 개체 자리가 남는다.
+#[test]
+fn removing_object_after_empty_field_keeps_field_end_slot() {
+    use crate::document_core::hyperlink::HyperlinkTarget;
+    use crate::document_core::DocumentCore;
+    let mut core = DocumentCore::new_empty();
+    core.create_blank_document_native().unwrap();
+    core.insert_text_native(0, 0, 0, "링크 문단").unwrap();
+    core.insert_hyperlink_native(&HyperlinkTarget::body(0, 0), 0, 2, "https://example.com/")
+        .unwrap();
+    core.delete_text_native(0, 0, 0, 2).unwrap();
+    core.insert_footnote_native(0, 0, 2).unwrap();
+    let p = &mut core.document.sections[0].paragraphs[0];
+    let before = p.char_offsets[..2].to_vec();
+    let ci = p
+        .controls
+        .iter()
+        .position(|c| matches!(c, Control::Footnote(_)))
+        .unwrap();
+    p.remove_control(ci);
+    assert_eq!(p.char_offsets[..2], before[..], "앞 글자 자리가 당겨졌다");
+    assert_eq!(p.char_offsets[2], before[1] + 1, "각주 자리가 남았다");
+}
+
+/// 쪽 감추기를 넣고 빼면 문단 맨 앞 컨트롤 자리(8유닛)와 누름틀 범위 번호가 함께 움직인다. 종전에는
+/// 컨트롤 목록에만 넣고 빼서 범위가 엉뚱한 컨트롤을 가리키고 글자 수가 자리와 어긋났다.
+#[test]
+fn page_hide_moves_slots_and_field_ranges() {
+    use crate::document_core::hyperlink::HyperlinkTarget;
+    use crate::document_core::DocumentCore;
+    let mut core = DocumentCore::new_empty();
+    core.create_blank_document_native().unwrap();
+    core.insert_text_native(0, 0, 0, "링크 문단").unwrap();
+    core.split_paragraph_native(0, 0, 0, None).unwrap();
+    core.insert_hyperlink_native(&HyperlinkTarget::body(0, 1), 0, 2, "https://example.com/")
+        .unwrap();
+    let field = |core: &DocumentCore| {
+        let p = &core.document.sections[0].paragraphs[1];
+        let r = &p.field_ranges[0];
+        (matches!(p.controls[r.control_idx], Control::Field(_)), p.char_count)
+    };
+    let (_, before) = field(&core);
+    core.set_page_hide_native(0, 1, true, false, false, false, false, false)
+        .unwrap();
+    assert_eq!(field(&core), (true, before + 8), "넣은 뒤");
+    let bytes = core.export_hwp_native().unwrap();
+    let again = DocumentCore::from_bytes(&bytes).unwrap();
+    assert_eq!(field(&again), field(&core), "다시 연 범위");
+    core.set_page_hide_native(0, 1, false, false, false, false, false, false)
+        .unwrap();
+    assert_eq!(field(&core), (true, before), "뺀 뒤");
+}
