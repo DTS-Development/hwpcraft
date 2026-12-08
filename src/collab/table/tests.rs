@@ -51,7 +51,7 @@ pub(crate) fn view(st: &HwpDoc, keys: &Keys) -> Vec<TableView> {
             .anchors
             .iter()
             .map(|&a| {
-                let d = st.story(&cell_key(lay.rows[a.0], lay.cols[a.1]));
+                let d = cell_story(st, &cell_key(lay.rows[a.0], lay.cols[a.1]), keys);
                 let props = CELL_PROPS
                     .iter()
                     .map(|n| lay.prop(st, a, n, keys))
@@ -195,7 +195,11 @@ fn check_command(cmd: fn(&mut DocumentCore, usize, usize)) -> Result<(), String>
     let fresh = open_state(&mut core, &mut Counter(0))?;
     let keys = Keys::new(&core.document);
     if view(&st, &keys) != view(&fresh, &keys) {
-        return Err("새로 연 상태와 표 모습이 다르다".into());
+        return Err(format!(
+            "새로 연 상태와 표 모습이 다르다\n{:?}\n{:?}",
+            view(&st, &keys),
+            view(&fresh, &keys)
+        ));
     }
     let bytes = core.export_hwp_native().map_err(|e| e.to_string())?;
     let mut again = DocumentCore::from_bytes(&bytes).map_err(|e| e.to_string())?;
@@ -265,4 +269,315 @@ fn spans_are_clipped_by_the_table_and_earlier_anchors() {
             (2, 2, 1, 1)
         ]
     );
+}
+
+// ───────────────────────────── d2: 받기 ─────────────────────────────
+
+use crate::collab::engine::tests::{run_sites, Server, Site};
+use craft_collab_ot::core::Doc as _;
+use craft_collab_ot::sim::Rng;
+
+/// 문서의 표마다(속 표 포함, 문서 차례) 모습: (행 수, 열 수, 칸마다 (자리, span, 글, 크기·여백·정렬·테두리)).
+type DocTable = (u16, u16, Vec<(u16, u16, u16, u16, Vec<String>, String)>);
+
+fn doc_tables(core: &DocumentCore) -> Vec<DocTable> {
+    fn walk(paras: &[Paragraph], out: &mut Vec<DocTable>) {
+        for p in paras {
+            for c in &p.controls {
+                let Control::Table(t) = c else { continue };
+                let cells = t
+                    .cells
+                    .iter()
+                    .map(|c| {
+                        let looks = format!(
+                            "{} {} {:?} {} {:?} {} {}",
+                            c.width,
+                            c.height,
+                            (c.padding.left, c.padding.top),
+                            c.border_fill_id,
+                            c.vertical_align,
+                            c.is_header,
+                            c.text_direction
+                        );
+                        (
+                            c.row,
+                            c.col,
+                            c.row_span,
+                            c.col_span,
+                            c.paragraphs.iter().map(|p| p.text.clone()).collect(),
+                            looks,
+                        )
+                    })
+                    .collect();
+                out.push((t.row_count, t.col_count, cells));
+                for cell in &t.cells {
+                    walk(&cell.paragraphs, out);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&core.document.sections[0].paragraphs, &mut out);
+    out
+}
+
+/// 표 칸이 격자를 빈틈·겹침 없이 덮는다.
+fn assert_rectangular(core: &DocumentCore) {
+    for (nr, nc, cells) in doc_tables(core) {
+        let mut hit = vec![0u8; nr as usize * nc as usize];
+        for (r, c, rs, cs, ..) in &cells {
+            for y in *r..r + rs {
+                for x in *c..c + cs {
+                    assert!(y < nr && x < nc, "칸이 표 밖이다 {cells:?}");
+                    hit[y as usize * nc as usize + x as usize] += 1;
+                }
+            }
+        }
+        assert!(
+            hit.iter().all(|&h| h == 1),
+            "직사각형이 아니다 {nr}x{nc} {cells:?}"
+        );
+    }
+}
+
+type Edit = fn(&mut DocumentCore);
+
+/// 두 사이트가 각자 고치고 서로 다 받은 뒤 모인 문서.
+/// 편집 하나마다 곧바로 뽑는다(편집기가 명령마다 뽑는 것과 같다).
+fn exchange(a_edits: &[Edit], b_edits: &[Edit]) -> (Site, Site) {
+    let mut a = Site::with(0, table_doc());
+    let mut b = Site::with(1, table_doc());
+    for (s, edits) in [(&mut a, a_edits), (&mut b, b_edits)] {
+        for e in edits {
+            e(&mut s.core);
+            let ops = s.capture();
+            s.sc.local_edit(ops);
+        }
+    }
+    let mut server = Server { log: Vec::new() };
+    // 받은 뒤 표 개체 속성 맞춤을 보낼 수 있으니 더 보낼 것이 없을 때까지 주고받는다.
+    loop {
+        let n = server.log.len();
+        server.send(0, &mut a);
+        server.send(1, &mut b);
+        while server.deliver(0, &mut a) {}
+        while server.deliver(1, &mut b) {}
+        if server.log.len() == n && !a.sc.has_pending() && !b.sc.has_pending() {
+            break;
+        }
+    }
+    assert_eq!(a.st.canon(), b.st.canon(), "상태가 모이지 않았다");
+    assert_eq!(
+        doc_tables(&a.core),
+        doc_tables(&b.core),
+        "표가 모이지 않았다"
+    );
+    assert_rectangular(&a.core);
+    (a, b)
+}
+
+/// 한쪽은 행을, 다른 쪽은 열을 넣고 칸에 글을 쓴다: 둘 다 3x4 직사각형, 만난 칸은 빈 칸, 글은 그대로.
+#[test]
+fn concurrent_row_and_column_inserts_stay_rectangular() {
+    let (a, _) = exchange(
+        &[
+            |c| {
+                let (p, i) = find_table(c);
+                c.insert_table_row_native(0, p, i, 0, true).unwrap();
+            },
+            |c| {
+                let (p, i) = find_table(c);
+                c.insert_text_in_cell_native(0, p, i, 0, 0, 0, "가")
+                    .unwrap();
+            },
+        ],
+        &[
+            |c| {
+                let (p, i) = find_table(c);
+                c.insert_table_column_native(0, p, i, 2, true).unwrap();
+            },
+            |c| {
+                let (p, i) = find_table(c);
+                c.insert_text_in_cell_native(0, p, i, 1, 0, 0, "나")
+                    .unwrap();
+            },
+        ],
+    );
+    let t = &doc_tables(&a.core)[0];
+    assert_eq!((t.0, t.1), (3, 4));
+    let texts: Vec<String> = t.2.iter().map(|c| c.4.concat()).collect();
+    assert!(texts.contains(&"가칸0".to_string()), "{texts:?}");
+    assert!(texts.contains(&"나칸1".to_string()), "{texts:?}");
+}
+
+/// 한쪽이 합치는 동안 다른 쪽이 합쳐지는 자리 사이에 행을 넣어도 표는 직사각형이다.
+#[test]
+fn merge_against_row_insert_stays_rectangular() {
+    exchange(
+        &[|c| {
+            let (p, i) = find_table(c);
+            c.merge_table_cells_native(0, p, i, 0, 0, 1, 1).unwrap();
+        }],
+        &[
+            |c| {
+                let (p, i) = find_table(c);
+                c.insert_table_row_native(0, p, i, 0, true).unwrap();
+            },
+            |c| {
+                let (p, i) = find_table(c);
+                c.delete_table_column_native(0, p, i, 1).unwrap();
+            },
+        ],
+    );
+}
+
+/// 두 쪽이 서로 다른 행을 지워 행이 하나도 없으면 빈 칸 하나 표가 되고, 그래도 상태와 같다.
+#[test]
+fn deleting_every_row_leaves_a_placeholder_cell() {
+    let (a, _) = exchange(
+        &[|c| {
+            let (p, i) = find_table(c);
+            c.delete_table_row_native(0, p, i, 0).unwrap();
+        }],
+        &[|c| {
+            let (p, i) = find_table(c);
+            c.delete_table_row_native(0, p, i, 1).unwrap();
+        }],
+    );
+    let t = &doc_tables(&a.core)[0];
+    assert_eq!((t.0, t.1, t.2.len()), (1, 1, 1));
+}
+
+/// 한쪽이 새 표와 칸 속 표를 넣으면 다른 쪽에 같은 표가 생긴다.
+#[test]
+fn new_and_nested_tables_travel() {
+    let (a, _) = exchange(
+        &[
+            |c| {
+                c.create_table_native(0, 0, 0, 2, 2).unwrap();
+            },
+            |c| {
+                let (p, i) = find_table(c);
+                c.insert_text_in_cell_native(0, p, i, 3, 0, 0, "새 표")
+                    .unwrap();
+            },
+            |c| {
+                let (p, i) = find_table(c);
+                c.create_table_in_cell_by_path_native(
+                    0,
+                    p,
+                    &[(i, 0, 0)],
+                    0,
+                    1,
+                    2,
+                    None,
+                    None,
+                    true,
+                )
+                .unwrap();
+            },
+        ],
+        &[|c| {
+            let (p, i) = find_table(c);
+            c.insert_text_in_cell_native(0, p, i, 2, 0, 0, "옛 표")
+                .unwrap();
+        }],
+    );
+    assert_eq!(doc_tables(&a.core).len(), 3);
+}
+
+/// 표를 고치는 명령 하나를 마구 고른다(본문 글도 가끔).
+fn random_table_edit(core: &mut DocumentCore, rng: &mut Rng) {
+    const BITS: [&str; 4] = ["a", "가", "😀", " "];
+    let Some((p, i)) = core.document.sections[0]
+        .paragraphs
+        .iter()
+        .enumerate()
+        .find_map(|(pi, para)| {
+            para.controls
+                .iter()
+                .position(|c| matches!(c, Control::Table(_)))
+                .map(|ci| (pi, ci))
+        })
+    else {
+        let _ = core.create_table_native(0, 0, 0, 2, 2);
+        return;
+    };
+    let Control::Table(t) = &core.document.sections[0].paragraphs[p].controls[i] else {
+        unreachable!()
+    };
+    let (nr, nc, n) = (t.row_count, t.col_count, t.cells.len());
+    let cell = rng.below(n);
+    let clen = t.cells[cell].paragraphs[0].text.chars().count();
+    let r = rng.below(nr as usize) as u16;
+    let c = rng.below(nc as usize) as u16;
+    let _ = match rng.below(14) {
+        0..=2 => core.insert_text_in_cell_native(
+            0,
+            p,
+            i,
+            cell,
+            0,
+            rng.below(clen + 1),
+            BITS[rng.below(BITS.len())],
+        ),
+        3 if clen > 0 => core.delete_text_in_cell_native(0, p, i, cell, 0, rng.below(clen), 1),
+        4 if nr < 6 => core.insert_table_row_native(0, p, i, r, rng.chance(1, 2)),
+        5 if nc < 6 => core.insert_table_column_native(0, p, i, c, rng.chance(1, 2)),
+        6 if nr > 1 => core.delete_table_row_native(0, p, i, r),
+        7 if nc > 1 => core.delete_table_column_native(0, p, i, c),
+        8 => {
+            let er = (r + rng.below(2) as u16).min(nr - 1);
+            let ec = (c + rng.below(2) as u16).min(nc - 1);
+            core.merge_table_cells_native(0, p, i, r, c, er, ec)
+        }
+        9 => core.split_table_cell_native(0, p, i, r, c),
+        10 => core.set_cell_properties_native(
+            0,
+            p,
+            i,
+            cell,
+            &format!(
+                r#"{{"verticalAlign":{},"paddingLeft":{}}}"#,
+                rng.below(3),
+                100 * rng.below(5)
+            ),
+        ),
+        11 => core.set_table_properties_native(
+            0,
+            p,
+            i,
+            &format!(r#"{{"cellSpacing":{}}}"#, 10 * rng.below(4)),
+        ),
+        12 => core.insert_text_native(0, 0, 0, BITS[rng.below(BITS.len())]),
+        _ => Ok(String::new()),
+    };
+}
+
+fn fuzz(seed: u64, sites: usize, steps: usize) {
+    let all = run_sites(seed, sites, steps, table_doc, random_table_edit);
+    for s in &all[1..] {
+        assert_eq!(
+            doc_tables(&s.core),
+            doc_tables(&all[0].core),
+            "seed {seed}: 표가 모이지 않았다"
+        );
+    }
+    for s in &all {
+        assert_rectangular(&s.core);
+    }
+}
+
+#[test]
+fn table_fuzz_two_sites() {
+    for seed in 0..60 {
+        fuzz(seed, 2, 80);
+    }
+}
+
+#[test]
+fn table_fuzz_three_sites() {
+    for seed in 100..130 {
+        fuzz(seed, 3, 100);
+    }
 }

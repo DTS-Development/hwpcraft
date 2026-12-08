@@ -8,17 +8,18 @@ use craft_collab_ot::reg::RegOp;
 use craft_collab_ot::seq::SeqOp;
 use craft_collab_ot::text::{Delta, Insert, Op};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use super::formats::{ensure_key, intern, sync_styles, Keys, Tbl, STY_PREFIX};
 use super::reconcile::{reconcile, Changed};
 use super::state::{text_op, HwpDoc, HwpOp, IdGen, KeyedSeq};
-use super::story::{paras_to_delta, K_CHAR, K_PARA};
-use super::table::capture_tables;
+use super::story::{obj_ids, obj_kinds, obj_order, paras_to_delta, K_CHAR, K_PARA};
+use super::table::{capture_tables, cell_key, cell_story, table_keys, table_of, Layout, Project};
 use crate::document_core::DocumentCore;
 use crate::model::control::Control;
 use crate::model::document::Document;
 use crate::model::paragraph::Paragraph;
+use crate::model::table::Table;
 
 /// 구역 목록 키.
 pub const SECS: &str = "secs";
@@ -28,8 +29,9 @@ pub fn body_key(sec_id: u64) -> String {
 }
 
 /// 문서의 처음 상태. 구역·개체 id는 `ids`에서 문서 순서로 받는다(같은 문서·같은 `ids`면 어느 쪽이 열어도 같다).
-/// 열기 전에 문서를 저장본 모습으로 맞춘다([`DocumentCore::settle_grown_table_heights`]).
+/// 열기 전에 문서를 저장본 모습으로 맞춘다(칸 폭 복구·넘친 표 높이, 다시 열 때와 같은 계산).
 pub fn open_state(core: &mut DocumentCore, ids: &mut dyn IdGen) -> Result<HwpDoc, String> {
+    core.settle_stored_cell_frame_widths();
     core.settle_grown_table_heights();
     let core = &*core;
     let mut st = HwpDoc::default();
@@ -264,6 +266,7 @@ pub fn capture(
     ids: &mut dyn IdGen,
 ) -> Result<Vec<HwpOp>, String> {
     // 상태는 저장본과 같은 값을 싣는다: 저장할 때 키울 표 높이를 먼저 문서에 적는다.
+    core.settle_stored_cell_frame_widths();
     core.settle_grown_table_heights();
     let core = &*core;
     let secs = st.seq_ids(SECS);
@@ -309,7 +312,14 @@ pub fn capture(
 }
 
 /// 원격 op(이미 내 미확정 편집 뒤로 변환된 것)를 상태와 문서에 반영한다.
+///
+/// 본문 글 op는 바로 문단에 맞춘다. 표 속 op(행·열 목록, 칸 글·속성, 표 속성)는 상태에만 먼저 반영하고,
+/// 받기 전 배치와 칸 글을 기억해 두었다가 끝에 바뀐 표마다 한 번 맞춘다.
 pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> Result<(), String> {
+    let mut touched = BTreeSet::new();
+    let mut old_lay = HashMap::new();
+    let mut old_story = HashMap::new();
+    let mut fresh = Vec::new();
     for op in ops {
         if let HwpOp::Reg(r) = op {
             if r.key.starts_with(STY_PREFIX) {
@@ -320,7 +330,7 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
                 continue;
             }
         }
-        let target = match op {
+        let body = match op {
             HwpOp::Text(t) => st
                 .seq_ids(SECS)
                 .iter()
@@ -328,17 +338,40 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
                 .map(|si| (si, t.key.clone())),
             _ => None,
         };
-        let Some((si, key)) = target else {
+        let Some((si, key)) = body else {
+            let key = match op {
+                HwpOp::Text(t) => &t.key,
+                HwpOp::Reg(r) => &r.key,
+                HwpOp::Seq(s) => &s.key,
+            };
+            if let Some(tid) = table_of(st, key) {
+                old_lay.entry(tid).or_insert_with(|| Layout::of(st, tid));
+                if let HwpOp::Text(t) = op {
+                    // 상태에 없는 칸 글(기본 빈 문단)은 None으로 둔다: `st.story`의 빈 글과 다르다.
+                    old_story
+                        .entry(t.key.clone())
+                        .or_insert_with(|| st.text.0.get(&t.key).cloned());
+                }
+                touched.insert(tid);
+            }
             st.apply(op).map_err(|e| e.to_string())?;
             continue;
         };
         let before = st.story(&key);
         st.apply(op).map_err(|e| e.to_string())?;
         let after = st.story(&key);
+        let st = &*st;
+        // 새로 들어온 표 embed는 상태로 만든다.
+        let had: BTreeSet<u64> = obj_ids(&before).into_iter().collect();
+        let new_tables: Vec<u64> = obj_kinds(&after)
+            .into_iter()
+            .filter(|(id, k)| k == "tbl" && !had.contains(id))
+            .map(|(id, _)| id)
+            .collect();
         // 새 서식은 문단을 맞추기 전에 서식표에 넣고, 다시 흘리기 전에 해소한다. 열쇠 표는 한 번만
         // 만들고, 넣은 것이 있을 때만 다시 만든다.
         let mut interned = false;
-        let changed = loop {
+        let (changed, built) = loop {
             // 서식표와 문단을 나눠 빌린다(열쇠 해석은 서식표, 맞추기는 문단).
             let Document {
                 doc_info,
@@ -347,26 +380,45 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
                 ..
             } = &mut core.document;
             let keys = Keys::of(doc_info, bin_data_content);
-            let missing: Vec<String> = used_keys(&after)
+            let mut need = used_keys(&after);
+            for &tid in &new_tables {
+                table_keys(st, tid, &keys, &mut need);
+            }
+            let missing: Vec<String> = need
                 .into_iter()
-                .filter(|k| {
-                    let t = if k.starts_with("ps.") {
-                        Tbl::Para
-                    } else {
-                        Tbl::Char
-                    };
-                    keys.find(t, k).is_none()
-                })
+                .filter(|k| keys.lookup(k).is_none())
                 .collect();
             if missing.is_empty() {
-                break reconcile(
+                let mut pj = Project {
+                    st,
+                    keys: &keys,
+                    old_lay: &HashMap::new(),
+                    old_story: &HashMap::new(),
+                    fresh: Vec::new(),
+                };
+                let mut err = None;
+                let r = reconcile(
                     &mut sections[si].paragraphs,
                     &before,
                     &after,
                     &keys,
-                    &mut |_| None::<Control>,
-                )
-                .map_err(|e| e.to_string())?;
+                    &mut |id| {
+                        if !new_tables.contains(&id) {
+                            return None;
+                        }
+                        match pj.new_table(id) {
+                            Ok(t) => Some(Control::Table(Box::new(t))),
+                            Err(e) => {
+                                err = Some(e);
+                                None
+                            }
+                        }
+                    },
+                );
+                if let Some(e) = err {
+                    return Err(e);
+                }
+                break (r.map_err(|e| e.to_string())?, pj.fresh);
             }
             if interned {
                 return Err(format!("서식 열쇠 {}를 넣었는데 찾지 못한다", missing[0]));
@@ -379,9 +431,162 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
             core.rebuild_resolved_styles();
             interned = true;
         };
+        // 방금 상태로 지은 표는 그 앞 op에서 기억한 받기 전 모습이 맞지 않으니 잊는다.
+        for tid in &built {
+            touched.remove(tid);
+            old_lay.remove(tid);
+        }
+        old_story.retain(|k: &String, _| table_of(st, k).is_none_or(|t| !built.contains(&t)));
+        fresh.extend(built);
         refresh(core, si, changed);
     }
+    if touched.is_empty() && fresh.is_empty() {
+        return Ok(());
+    }
+    sync_tables(st, core, &touched, &old_lay, &old_story, &fresh)
+}
+
+/// 반영한 표의 칸 문단을 다시 흘릴 자리: (구역, 문단, 표까지 경로, 표 controls 색인, 칸마다 문단 수).
+type Reflow = (usize, usize, Vec<(usize, usize, usize)>, usize, Vec<usize>);
+
+/// 바뀐 표를 상태에 맞추고, 맞춘 표와 새 표의 칸 문단을 다시 흘린 뒤 구역을 다시 조판한다.
+fn sync_tables(
+    st: &HwpDoc,
+    core: &mut DocumentCore,
+    touched: &BTreeSet<u64>,
+    old_lay: &HashMap<u64, Layout>,
+    old_story: &HashMap<String, Option<Delta>>,
+    fresh: &[u64],
+) -> Result<(), String> {
+    let mut need = BTreeSet::new();
+    {
+        let keys = Keys::new(&core.document);
+        for &tid in touched {
+            table_keys(st, tid, &keys, &mut need);
+        }
+        need.retain(|k| keys.lookup(k).is_none());
+    }
+    if !need.is_empty() {
+        let mut added = false;
+        for k in &need {
+            intern(&mut core.document, &st.reg, k, 0, &mut added)?;
+        }
+        core.rebuild_resolved_styles();
+    }
+    let mut reflow: Vec<Reflow> = Vec::new();
+    {
+        let Document {
+            doc_info,
+            bin_data_content,
+            sections,
+            ..
+        } = &mut core.document;
+        let keys = Keys::of(doc_info, bin_data_content);
+        let mut pj = Project {
+            st,
+            keys: &keys,
+            old_lay,
+            old_story,
+            fresh: Vec::new(),
+        };
+        let secs = st.seq_ids(SECS);
+        for (si, sec) in sections.iter_mut().enumerate() {
+            let story = st.story(&body_key(secs[si]));
+            let ids = obj_ids(&story);
+            let order = obj_order(&sec.paragraphs);
+            if ids.len() != order.len() {
+                return Err("본문 개체 수가 상태와 다르다".into());
+            }
+            for (id, (pi, ci)) in ids.into_iter().zip(order) {
+                if let Control::Table(t) = &mut sec.paragraphs[pi].controls[ci] {
+                    let mut walk = Walk {
+                        pj: &mut pj,
+                        touched,
+                        fresh,
+                        reflow: &mut reflow,
+                        si,
+                        pi,
+                    };
+                    walk.table(t, id, &mut Vec::new(), ci)?;
+                }
+            }
+        }
+    }
+    let mut secs = BTreeSet::new();
+    for (si, pi, prefix, ci, paras) in reflow {
+        let mut path = prefix.clone();
+        path.push((ci, 0, 0));
+        for (cell, n) in paras.into_iter().enumerate() {
+            path.last_mut().expect("경로").1 = cell;
+            for cpi in 0..n {
+                core.reflow_cell_paragraph_by_path(si, pi, &path, cpi);
+            }
+            core.recalculate_cell_paragraph_vpos_by_path(si, pi, &path, 0, None);
+        }
+        let top = prefix.first().map_or(ci, |e| e.0);
+        core.mark_cell_control_dirty(si, pi, top);
+        secs.insert(si);
+    }
+    // 표 구조 명령(insert_table_row_native 등)과 같은 뒤처리.
+    for si in secs {
+        core.document.sections[si].raw_stream = None;
+        core.recompose_section(si);
+    }
+    core.paginate_if_needed();
     Ok(())
+}
+
+/// 표를 따라 내려가며 바뀐 표를 맞추고 다시 흘릴 자리를 모은다.
+struct Walk<'p, 'a> {
+    pj: &'p mut Project<'a>,
+    touched: &'p BTreeSet<u64>,
+    fresh: &'p [u64],
+    reflow: &'p mut Vec<Reflow>,
+    si: usize,
+    pi: usize,
+}
+
+impl Walk<'_, '_> {
+    fn table(
+        &mut self,
+        t: &mut Table,
+        tid: u64,
+        prefix: &mut Vec<(usize, usize, usize)>,
+        ci: usize,
+    ) -> Result<(), String> {
+        let built = self.fresh.contains(&tid) || self.pj.fresh.contains(&tid);
+        let rebuilt = !built && self.touched.contains(&tid);
+        if rebuilt {
+            self.pj.rebuild(t, tid)?;
+        }
+        if built || rebuilt {
+            let paras = t.cells.iter().map(|c| c.paragraphs.len()).collect();
+            self.reflow
+                .push((self.si, self.pi, prefix.clone(), ci, paras));
+        }
+        let lay = Layout::of(self.pj.st, tid);
+        if lay.is_empty() {
+            return Ok(());
+        }
+        for (cell_idx, cell) in t.cells.iter_mut().enumerate() {
+            let key = cell_key(lay.rows[cell.row as usize], lay.cols[cell.col as usize]);
+            let story = cell_story(self.pj.st, &key, self.pj.keys);
+            let ids = obj_ids(&story);
+            let order = obj_order(&cell.paragraphs);
+            if ids.len() != order.len() {
+                return Err("칸 개체 수가 상태와 다르다".into());
+            }
+            for (id, (cpi, nci)) in ids.into_iter().zip(order) {
+                if let Control::Table(inner) = &mut cell.paragraphs[cpi].controls[nci] {
+                    prefix.push((ci, cell_idx, cpi));
+                    let r = self.table(inner, id, prefix, nci);
+                    prefix.pop();
+                    r?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// 고친 구역을 다시 조판한다. 원본 스트림은 버린다(저장이 모델에서 다시 쓴다).
@@ -411,4 +616,4 @@ fn refresh(core: &mut DocumentCore, si: usize, changed: Changed) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

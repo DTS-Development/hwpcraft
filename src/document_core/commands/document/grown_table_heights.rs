@@ -189,6 +189,37 @@ impl DocumentCore {
     /// 동시 편집: 저장할 때 키울 표 높이를 살아 있는 문서에도 적는다. 그러면 문서가 저장→다시 열기
     /// 모습과 같아져, 동기화 상태(저장본과 같은 값)가 사이트마다 같은 높이를 싣는다. 바뀐 구역은
     /// 다시 조판한다(다시 열기와 같은 배치).
+    /// 다시 열 때 고쳐질 칸 폭을 지금 문서에 미리 고친다(`from_parsed_document`의
+    /// `restore_stored_cell_frame_widths`와 같은 계산). 폭이 바뀐 구역만 다시 조판한다.
+    /// 동시 편집은 문서가 늘 저장본과 같아야 해서 잡기 전에 부른다.
+    pub(crate) fn settle_stored_cell_frame_widths(&mut self) {
+        let rounding_hu = px_to_hwpunit(0.5, crate::renderer::DEFAULT_DPI) as u32;
+        let para_shapes = self.document.doc_info.para_shapes.clone();
+        for si in 0..self.document.sections.len() {
+            let mut changed = false;
+            let restore = |node: &mut crate::model::identity::walk::Node<'_>| {
+                if let crate::model::identity::walk::Node::Control(Control::Table(table)) = node {
+                    let before: Vec<u32> = table.cells.iter().map(|c| c.width).collect();
+                    table.restore_stored_cell_frame_widths(rounding_hu, &para_shapes);
+                    changed |= table.cells.iter().map(|c| c.width).ne(before);
+                }
+                Ok(())
+            };
+            if crate::model::identity::walk::walk(
+                &mut self.document.sections[si].paragraphs,
+                restore,
+            )
+            .is_err()
+            {
+                continue;
+            }
+            if changed {
+                self.document.sections[si].raw_stream = None;
+                self.rebuild_section(si);
+            }
+        }
+    }
+
     pub(crate) fn settle_grown_table_heights(&mut self) {
         let heights = self.grown_table_heights();
         if heights.iter().all(Option::is_none) {

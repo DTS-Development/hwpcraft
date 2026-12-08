@@ -34,17 +34,20 @@ fn shape(core: &DocumentCore) -> Vec<(String, usize)> {
         .collect()
 }
 
-struct Site {
-    core: DocumentCore,
-    st: HwpDoc,
-    sc: SyncClient<HwpOp>,
+pub(crate) struct Site {
+    pub(crate) core: DocumentCore,
+    pub(crate) st: HwpDoc,
+    pub(crate) sc: SyncClient<HwpOp>,
     ids: Counter,
     seen: usize,
 }
 
 impl Site {
     fn new(n: u64) -> Self {
-        let mut core = base();
+        Self::with(n, base())
+    }
+
+    pub(crate) fn with(n: u64, mut core: DocumentCore) -> Self {
         let st = open_state(&mut core, &mut Counter(0)).unwrap();
         Site {
             core,
@@ -55,7 +58,7 @@ impl Site {
         }
     }
 
-    fn capture(&mut self) -> Vec<HwpOp> {
+    pub(crate) fn capture(&mut self) -> Vec<HwpOp> {
         capture(&mut self.st, &mut self.core, &mut self.ids).unwrap()
     }
 }
@@ -146,12 +149,22 @@ fn random_edit(core: &mut DocumentCore, rng: &mut Rng) {
     };
 }
 
-struct Server {
-    log: Vec<(usize, Entry<HwpOp>)>,
+/// 받은 뒤 저장본 맞춤으로 생길 수 있는 속성: 표 개체, 칸 폭과 그 폭을 담은 꼬리 바이트, 그리고
+/// 동시 지우기로 span이 잘린 칸의 폭이 바뀔 때 함께 적는 span·높이.
+fn settle_fixup(key: &str) -> bool {
+    (key.starts_with("t:") && key.ends_with(":obj"))
+        || (key.starts_with("c:")
+            && [":w", ":h", ":span", ":extra"]
+                .iter()
+                .any(|s| key.ends_with(s)))
+}
+
+pub(crate) struct Server {
+    pub(crate) log: Vec<(usize, Entry<HwpOp>)>,
 }
 
 impl Server {
-    fn send(&mut self, from: usize, s: &mut Site) {
+    pub(crate) fn send(&mut self, from: usize, s: &mut Site) {
         if let Some(b) = s.sc.next_send() {
             let rev = self.log.len() as u64 + 1;
             self.log.push((
@@ -166,12 +179,13 @@ impl Server {
         }
     }
 
-    fn deliver(&self, to: usize, s: &mut Site) -> bool {
+    pub(crate) fn deliver(&self, to: usize, s: &mut Site) -> bool {
         let Some((from, e)) = self.log.get(s.seen) else {
             return false;
         };
         // 받기 전 문서는 상태와 같아야 한다(편집마다 곧바로 뽑는다).
-        assert!(s.capture().is_empty(), "받기 전 문서가 상태와 다르다");
+        let pre = s.capture();
+        assert!(pre.is_empty(), "받기 전 문서가 상태와 다르다: {pre:?}");
         let e = Entry {
             own: *from == to,
             ..e.clone()
@@ -179,22 +193,60 @@ impl Server {
         let r = s.sc.receive(&e).unwrap();
         apply_remote(&mut s.st, &mut s.core, &r.local)
             .unwrap_or_else(|err| panic!("rev {} 반영: {err}", e.rev));
+        // 반영 뒤 문서는 상태와 같다. 다만 동시 구조 편집(행·열·합치기)이 만난 표는 저장본 모습으로
+        // 맞출 것(넘친 높이, 다시 열 때 고칠 칸 폭)이 생길 수 있어, 그 맞춤만은 내 편집으로 보낸다.
+        // 모든 쪽이 같은 상태에서 같은 계산을 하니 같은 값으로 모인다.
         let again = s.capture();
-        assert!(again.is_empty(), "반영 뒤 문서가 상태와 다르다: {again:?}");
+        assert!(
+            again
+                .iter()
+                .all(|op| matches!(op, HwpOp::Reg(r) if settle_fixup(&r.key))),
+            "반영 뒤 문서가 상태와 다르다: {again:?}"
+        );
+        if !again.is_empty() {
+            s.sc.local_edit(again);
+        }
         s.seen += 1;
         true
     }
 }
 
 fn run(seed: u64, sites: usize, steps: usize) {
+    let all = run_sites(seed, sites, steps, base, random_edit);
+    let first = all[0].st.canon();
+    for s in &all[1..] {
+        assert_eq!(s.st.canon(), first, "seed {seed}: 상태가 모이지 않았다");
+        assert_eq!(
+            shape(&s.core),
+            shape(&all[0].core),
+            "seed {seed}: 문서 글이 모이지 않았다"
+        );
+        // 서식 번호는 쪽마다 달라도 글자·문단마다 해석된 모양 내용은 같아야 한다.
+        assert_eq!(
+            looks(&s.core),
+            looks(&all[0].core),
+            "seed {seed}: 모양 내용이 갈렸다"
+        );
+    }
+}
+
+/// 사이트 `sites`개가 같은 `base` 문서에서 `edit`로 고치고 주고받다가 다 보내고 다 받는다. 끝에 상태가
+/// 같은지, 저장본이 상태와 같은지 본다.
+pub(crate) fn run_sites(
+    seed: u64,
+    sites: usize,
+    steps: usize,
+    base: fn() -> DocumentCore,
+    edit: fn(&mut DocumentCore, &mut Rng),
+) -> Vec<Site> {
     let mut rng = Rng::new(seed);
-    let mut all: Vec<Site> = (0..sites as u64).map(Site::new).collect();
+    let mut all: Vec<Site> = (0..sites as u64).map(|n| Site::with(n, base())).collect();
     let mut server = Server { log: Vec::new() };
     for _ in 0..steps {
         let c = rng.below(sites);
         match rng.below(10) {
             0..=4 => {
-                random_edit(&mut all[c].core, &mut rng);
+                edit(&mut all[c].core, &mut rng);
                 let ops = all[c].capture();
                 all[c].sc.local_edit(ops);
             }
@@ -222,21 +274,11 @@ fn run(seed: u64, sites: usize, steps: usize) {
     let first = all[0].st.canon();
     for s in &all[1..] {
         assert_eq!(s.st.canon(), first, "seed {seed}: 상태가 모이지 않았다");
-        assert_eq!(
-            shape(&s.core),
-            shape(&all[0].core),
-            "seed {seed}: 문서 글이 모이지 않았다"
-        );
-        // 서식 번호는 쪽마다 달라도 글자·문단마다 해석된 모양 내용은 같아야 한다.
-        assert_eq!(
-            looks(&s.core),
-            looks(&all[0].core),
-            "seed {seed}: 모양 내용이 갈렸다"
-        );
     }
     for s in &mut all {
         exported_matches_state(s, seed);
     }
+    all
 }
 
 /// 반영한 문서를 HWP로 저장해 다시 열어도 상태와 같다(동기화 자료는 파일에 없다).

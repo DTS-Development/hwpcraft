@@ -18,14 +18,16 @@ use serde_json::{json, Value};
 
 use super::engine::{erase_ids, story_diff, used_keys};
 use super::formats::{ensure_key, Keys, Tbl};
+use super::reconcile::reconcile;
 use super::state::{text_op, HwpDoc, HwpOp, IdGen, KeyedSeq};
-use super::story::{obj_ids, obj_order, paras_to_delta};
+use super::story::{obj_ids, obj_kinds, obj_order, paras_to_delta};
 use crate::model::control::Control;
 use crate::model::paragraph::Paragraph;
 use crate::model::raw_provenance::record_digest;
 use crate::model::table::{Cell, Table, TableZone};
 use crate::parser::control::parse_common_obj_attr;
 use crate::serializer::control::{cell_list_tail, table_ctrl_data, table_record_attr};
+use std::collections::{BTreeSet, HashMap};
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
@@ -236,6 +238,7 @@ pub type Anchor = (usize, usize, usize, usize);
 /// 상태가 정하는 표 배치.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Layout {
+    pub tid: u64,
     pub rows: Vec<u64>,
     pub cols: Vec<u64>,
     /// 행 우선 차례.
@@ -244,8 +247,11 @@ pub struct Layout {
 
 impl Layout {
     pub fn of(st: &HwpDoc, t: u64) -> Layout {
-        let rows = st.seq_ids(&rows_key(t));
-        let cols = st.seq_ids(&cols_key(t));
+        Self::with(st, t, st.seq_ids(&rows_key(t)), st.seq_ids(&cols_key(t)))
+    }
+
+    /// 행·열 목록을 따로 준 배치(span은 상태 값).
+    pub fn with(st: &HwpDoc, t: u64, rows: Vec<u64>, cols: Vec<u64>) -> Layout {
         let (nr, nc) = (rows.len(), cols.len());
         let mut covered = vec![false; nr * nc];
         let mut anchors = Vec::new();
@@ -277,6 +283,7 @@ impl Layout {
             }
         }
         Layout {
+            tid: t,
             rows,
             cols,
             anchors,
@@ -305,23 +312,34 @@ impl Layout {
         }
         let (rid, cid) = (self.rows[r], self.cols[c]);
         if let Some(v) = st.reg.0.get(&cell_reg(rid, cid, name)) {
-            return v.clone();
+            // 동시 지우기로 span이 잘린 칸은 크기도 남은 칸 수만큼 줄인다(같은 열 칸 폭과 맞게).
+            let span = st.reg.0.get(&cell_reg(rid, cid, "span"));
+            let at = |i: usize| span.and_then(|s| s.get(i)).and_then(Value::as_u64);
+            let (kept, had) = match name {
+                "w" => (cs as u64, at(1)),
+                "h" => (rs as u64, at(0)),
+                _ => return v.clone(),
+            };
+            return match (v.as_u64(), had) {
+                (Some(n), Some(had)) if had > kept => json!(n * kept / had),
+                _ => v.clone(),
+            };
         }
-        let near = |same: &dyn Fn(&Anchor) -> bool| {
-            self.anchors
-                .iter()
-                .filter(|x| same(x))
-                .find_map(|x| {
-                    st.reg
-                        .0
-                        .get(&cell_reg(self.rows[x.0], self.cols[x.1], name))
-                        .cloned()
-                })
-                .unwrap_or(json!(DEFAULT_SIZE))
+        // 크기는 그 열(행)을 넣을 때 실은 값. 합친 칸은 덮은 열(행) 값의 합.
+        let size = |list: &str, ids: &[u64], from: usize, n: usize| -> Value {
+            let vals = st.seqs.get(list).map(|s| &s.0[..]).unwrap_or_default();
+            let one = |id: u64| {
+                vals.iter()
+                    .find(|e| e.0 == id)
+                    .and_then(|e| e.1.get(name))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(DEFAULT_SIZE as u64)
+            };
+            json!(ids[from..from + n].iter().map(|&id| one(id)).sum::<u64>())
         };
         match name {
-            "w" => near(&|x| x.1 == c && x.3 == 1),
-            "h" => near(&|x| x.0 == r && x.2 == 1),
+            "w" => size(&cols_key(self.tid), &self.cols, c, cs),
+            "h" => size(&rows_key(self.tid), &self.rows, r, rs),
             _ => cell_prop(&Cell::default(), name, keys),
         }
     }
@@ -394,12 +412,46 @@ fn seq_op(key: String, op: SeqOp) -> HwpOp {
 
 /// 문서 행(열) 차례 -> 상태 행(열) id. 수가 같으면 그대로, 다르면 서명 LCS(`None`은 새 행).
 /// 상태에서 사라질 행은 지우기 op, 새 행은 id를 받아 넣기 op로 `out`에 낸다.
+/// 행 높이(`rows`)나 열 폭. span 1 칸이 있으면 그 최댓값, 합친 칸만 있으면 합친 칸 크기에서 아는
+/// 줄 크기를 빼고 모르는 줄 수로 나눈 값. 그것도 없으면 0.
+fn grid_sizes(t: &Table, rows: bool) -> Vec<u32> {
+    let place = |c: &Cell| {
+        if rows {
+            (c.row as usize, c.row_span.max(1) as usize, c.height)
+        } else {
+            (c.col as usize, c.col_span.max(1) as usize, c.width)
+        }
+    };
+    let n = if rows { t.row_count } else { t.col_count } as usize;
+    let mut known = vec![None::<u32>; n];
+    for (at, span, size) in t.cells.iter().map(place) {
+        if span == 1 && at < n {
+            known[at] = Some(known[at].map_or(size, |k| k.max(size)));
+        }
+    }
+    let mut out: Vec<u32> = known.iter().map(|k| k.unwrap_or(0)).collect();
+    for (at, span, size) in t.cells.iter().map(place) {
+        let range = at.min(n)..(at + span).min(n);
+        let unknown = range.clone().filter(|&i| known[i].is_none()).count() as u32;
+        if unknown == 0 {
+            continue;
+        }
+        let rest: u32 = range.clone().filter_map(|i| known[i]).sum();
+        let each = size.saturating_sub(rest) / unknown;
+        for i in range.filter(|&i| known[i].is_none()) {
+            out[i] = out[i].max(each);
+        }
+    }
+    out
+}
+
 fn match_ids(
     key: String,
     old: &[u64],
     doc_sigs: &[Sig],
     st_sigs: &[Sig],
     fresh: bool,
+    value: &dyn Fn(usize) -> Value,
     ids: &mut dyn IdGen,
     out: &mut Vec<HwpOp>,
 ) -> Result<Vec<u64>, String> {
@@ -422,14 +474,7 @@ fn match_ids(
             Some(j) => old[*j],
             None => {
                 let id = ids.next_id().ok_or("id가 모자란다")?;
-                out.push(seq_op(
-                    key.clone(),
-                    SeqOp::Ins {
-                        i,
-                        id,
-                        v: json!({}),
-                    },
-                ));
+                out.push(seq_op(key.clone(), SeqOp::Ins { i, id, v: value(i) }));
                 id
             }
         };
@@ -452,6 +497,12 @@ fn capture_table(
     }
     let lay = Layout::of(st, tid);
     let (nr, nc) = (t.row_count as usize, t.col_count as usize);
+    // 행이나 열이 하나도 없는 상태는 문서에서 빈 칸 하나다(`Project::rebuild`): 그 칸이 그대로면
+    // 같다고 본다. 글이나 속성을 고쳤으면 새 행·열 하나로 싣는다(크기는 저장본 맞춤이 바꿀 수 있어 뺀다).
+    let placeholder = lay.is_empty()
+        && nr == 1
+        && nc == 1
+        && t.cells.first().is_none_or(|c| is_placeholder(c, keys));
     // 행·열 서명: 그 행(열)에 앵커가 있는 칸들의 글과 span.
     let doc_sig = |row: bool, i: usize| -> Sig {
         t.cells
@@ -468,7 +519,7 @@ fn capture_table(
             .iter()
             .filter(|a| (if row { a.0 } else { a.1 }) == i)
             .map(|a| {
-                let d = st.story(&cell_key(lay.rows[a.0], lay.cols[a.1]));
+                let d = cell_story(st, &cell_key(lay.rows[a.0], lay.cols[a.1]), keys);
                 (story_sig(&d), a.2 as u16, a.3 as u16)
             })
             .collect()
@@ -484,12 +535,20 @@ fn capture_table(
             vec![Vec::new(); n]
         }
     };
+    if placeholder {
+        return capture_table_props(st, t, tid, keys, sets, out);
+    }
+    // 새 행·열 값에 그때 높이·폭을 싣는다. 칸 크기 속성이 없는 칸(동시에 넣은 행과 열이 만난 칸)의
+    // 기본값이 된다. 목록 값은 바뀌지 않으니 기본값이 다른 칸 편집에 따라 흔들리지 않는다.
+    let heights = grid_sizes(t, true);
+    let widths = grid_sizes(t, false);
     let rows = match_ids(
         rows_key(tid),
         &lay.rows,
         &sigs(true, nr, &doc_sig),
         &sigs(true, lay.rows.len(), &st_sig),
         fresh,
+        &|i| json!({ "h": heights.get(i).copied().filter(|&h| h > 0).unwrap_or(DEFAULT_SIZE) }),
         ids,
         out,
     )?;
@@ -499,16 +558,25 @@ fn capture_table(
         &sigs(false, nc, &doc_sig),
         &sigs(false, lay.cols.len(), &st_sig),
         fresh,
+        &|i| json!({ "w": widths.get(i).copied().filter(|&w| w > 0).unwrap_or(DEFAULT_SIZE) }),
         ids,
         out,
     )?;
+    let now = Layout::with(st, tid, rows.clone(), cols.clone());
     for cell in &t.cells {
         let (Some(&rid), Some(&cid)) = (rows.get(cell.row as usize), cols.get(cell.col as usize))
         else {
             return Err("칸 자리가 표 밖이다".into());
         };
         let key = cell_key(rid, cid);
-        let (change, story) = story_diff(&st.story(&key), &cell.paragraphs, keys, ids)?;
+        // 상태에 없는 칸 글은 빈 문단 하나로 본다. 달라졌으면 빈 글에서부터 싣는다.
+        let (change, story) = match st.text.0.get(&key) {
+            Some(old) => story_diff(old, &cell.paragraphs, keys, ids)?,
+            None => match story_diff(&cell_story(st, &key, keys), &cell.paragraphs, keys, ids)? {
+                (None, story) => (None, story),
+                _ => story_diff(&Delta::new(), &cell.paragraphs, keys, ids)?,
+            },
+        };
         capture_tables(st, &cell.paragraphs, &story, keys, ids, sets, out)?;
         if let Some(change) = change {
             for k in used_keys(&change) {
@@ -516,14 +584,33 @@ fn capture_table(
             }
             out.push(text_op(&key, change));
         }
-        let before = lay.anchor_of(rid, cid);
+        // 이번 잡기의 행·열 목록으로 본 배치와 비긴다: 행·열을 넣거나 빼면 잘렸던 span이 다시
+        // 펴질 수 있다. 새 행·열의 칸은 상태에 없던 칸이니 값을 다 적는다.
+        let before = if lay.rows.contains(&rid) && lay.cols.contains(&cid) {
+            now.anchor_of(rid, cid)
+        } else {
+            None
+        };
+        let cur = |name: &str| match before {
+            Some(a) => Some(now.prop(st, a, name, keys)),
+            None => st.reg.0.get(&cell_reg(rid, cid, name)).cloned(),
+        };
+        // 저장된 span이 동시 지우기로 잘린 칸은 크기를 잘린 만큼 줄여 본다(`Layout::prop`). 이 칸의
+        // span·크기를 고치면 셋을 함께 문서 값으로 적는다: 크기만 적으면 다음 잡기에서 또 줄여 보게 된다.
+        let clipped = st
+            .reg
+            .0
+            .get(&cell_reg(rid, cid, "span"))
+            .is_some_and(|s| *s != cell_prop(cell, "span", keys));
+        let sized = ["span", "w", "h"];
+        let resize = clipped
+            && sized
+                .iter()
+                .any(|n| cur(n).as_ref() != Some(&cell_prop(cell, n, keys)));
         for name in CELL_PROPS {
             let v = cell_prop(cell, name, keys);
-            let cur = match before {
-                Some(a) => Some(lay.prop(st, a, name, keys)),
-                None => st.reg.0.get(&cell_reg(rid, cid, name)).cloned(),
-            };
-            if cur.as_ref() != Some(&v) {
+            let forced = resize && sized.contains(&name);
+            if forced || cur(name).as_ref() != Some(&v) {
                 let mut ks = Vec::new();
                 prop_keys(&v, &mut ks);
                 for k in ks {
@@ -533,6 +620,17 @@ fn capture_table(
             }
         }
     }
+    capture_table_props(st, t, tid, keys, sets, out)
+}
+
+fn capture_table_props(
+    st: &HwpDoc,
+    t: &Table,
+    tid: u64,
+    keys: &Keys,
+    sets: &mut Vec<(String, Value)>,
+    out: &mut Vec<HwpOp>,
+) -> Result<(), String> {
     for name in TABLE_PROPS {
         let v = table_prop(t, name, keys);
         let rk = table_reg(tid, name);
@@ -546,6 +644,219 @@ fn capture_table(
         }
     }
     Ok(())
+}
+
+// ───────────────────────────── 투영 ─────────────────────────────
+
+/// 칸 글 스토리. 상태에 없으면(동시 행·열 삽입이 만난 칸) 빈 문단 하나.
+pub fn cell_story(st: &HwpDoc, key: &str, keys: &Keys) -> Delta {
+    match st.text.0.get(key) {
+        Some(d) => d.clone(),
+        None => paras_to_delta(&[Paragraph::new_empty()], keys, &mut |_, _, _| 0),
+    }
+}
+
+/// 행·열이 없는 표 자리 칸(`Project::rebuild`이 만든 그대로)인가.
+fn is_placeholder(c: &Cell, keys: &Keys) -> bool {
+    let empty = Cell::new_empty(0, 0, DEFAULT_SIZE, DEFAULT_SIZE, 0);
+    paras_to_delta(&c.paragraphs, keys, &mut |_, _, _| 0)
+        == paras_to_delta(&empty.paragraphs, keys, &mut |_, _, _| 0)
+        && CELL_PROPS
+            .iter()
+            .filter(|n| !matches!(**n, "w" | "h" | "lhw" | "extra"))
+            .all(|n| cell_prop(c, n, keys) == cell_prop(&empty, n, keys))
+}
+
+/// 상태 열쇠가 딸린 표 id(`rows:`·`cols:`·`t:`·`c:` 열쇠). 칸 열쇠는 그 행이 든 표.
+pub fn table_of(st: &HwpDoc, key: &str) -> Option<u64> {
+    let num = |s: &str| s.parse::<u64>().ok();
+    if let Some(t) = key
+        .strip_prefix("rows:")
+        .or_else(|| key.strip_prefix("cols:"))
+    {
+        return num(t);
+    }
+    if let Some(rest) = key.strip_prefix("t:") {
+        return num(rest.split(':').next()?);
+    }
+    let rest = key.strip_prefix("c:")?;
+    let rid = num(rest.split('.').next()?)?;
+    st.seqs
+        .iter()
+        .filter(|(k, _)| k.starts_with("rows:"))
+        .find(|(_, s)| s.0.iter().any(|e| e.0 == rid))
+        .and_then(|(k, _)| num(&k["rows:".len()..]))
+}
+
+/// 표(속 표 포함)를 문서에 풀 때 필요한 서식 열쇠.
+pub fn table_keys(st: &HwpDoc, tid: u64, keys: &Keys, out: &mut BTreeSet<String>) {
+    let lay = Layout::of(st, tid);
+    let mut ks = Vec::new();
+    for &a in &lay.anchors {
+        let story = cell_story(st, &cell_key(lay.rows[a.0], lay.cols[a.1]), keys);
+        out.extend(used_keys(&story));
+        for (id, kind) in obj_kinds(&story) {
+            if kind == "tbl" {
+                table_keys(st, id, keys, out);
+            }
+        }
+        for name in CELL_PROPS {
+            prop_keys(&lay.prop(st, a, name, keys), &mut ks);
+        }
+    }
+    for name in TABLE_PROPS {
+        if let Some(v) = st.reg.0.get(&table_reg(tid, name)) {
+            prop_keys(v, &mut ks);
+        }
+    }
+    out.extend(ks);
+}
+
+/// 테두리/배경 참조 값 -> 이 문서 번호(1부터, 0 = 없음).
+fn bf_id(v: &Value, keys: &Keys) -> Result<u16, String> {
+    match v {
+        Value::Null => Ok(0),
+        Value::String(s) => keys
+            .find(Tbl::Border, s)
+            .map(|i| i as u16 + 1)
+            .ok_or_else(|| format!("서식 열쇠 {s}가 없다")),
+        v => get(v),
+    }
+}
+
+/// 표를 문서에 풀 때 쓰는 것들. `old_*`은 이번 받기 전 값(문서가 아직 그 모습이다).
+pub struct Project<'a> {
+    pub st: &'a HwpDoc,
+    pub keys: &'a Keys<'a>,
+    pub old_lay: &'a HashMap<u64, Layout>,
+    pub old_story: &'a HashMap<String, Option<Delta>>,
+    /// 새로 만든 표(칸 문단을 다시 흘려야 한다).
+    pub fresh: Vec<u64>,
+}
+
+impl Project<'_> {
+    /// 상태로 새 표를 만든다(원격이 넣은 표 embed).
+    pub fn new_table(&mut self, tid: u64) -> Result<Table, String> {
+        let mut t = Table::default();
+        self.rebuild(&mut t, tid)?;
+        self.fresh.push(tid);
+        Ok(t)
+    }
+
+    /// 칸 문단 `paras`(지금 `before` 모습)를 `after`에 맞춘다. 새 속 표는 상태로 만든다.
+    fn cell_paras(
+        &mut self,
+        paras: &mut Vec<Paragraph>,
+        before: &Delta,
+        after: &Delta,
+    ) -> Result<(), String> {
+        if before == after {
+            return Ok(());
+        }
+        let kinds: HashMap<u64, String> = obj_kinds(after).into_iter().collect();
+        let keys = self.keys;
+        let mut err = None;
+        let r = reconcile(paras, before, after, keys, &mut |id| {
+            if kinds.get(&id).map(String::as_str) != Some("tbl") {
+                return None;
+            }
+            match self.new_table(id) {
+                Ok(t) => Some(Control::Table(Box::new(t))),
+                Err(e) => {
+                    err = Some(e);
+                    None
+                }
+            }
+        });
+        match (r, err) {
+            (_, Some(e)) => Err(e),
+            (r, None) => r.map(|_| ()).map_err(|e| e.to_string()),
+        }
+    }
+
+    /// 문서 표 `t`(받기 전 배치 모습)를 상태 표 `tid`에 맞춘다. 남는 칸은 문단을 그대로 두고 고친다.
+    pub fn rebuild(&mut self, t: &mut Table, tid: u64) -> Result<(), String> {
+        let st = self.st;
+        let keys = self.keys;
+        let lay = Layout::of(st, tid);
+        let old = self
+            .old_lay
+            .get(&tid)
+            .cloned()
+            .unwrap_or_else(|| lay.clone());
+        // 받기 전 칸을 (행 id, 열 id)로. 빈 표 자리 칸(행·열이 0개일 때)은 버린다.
+        let mut by_id: HashMap<(u64, u64), Cell> = HashMap::new();
+        for c in std::mem::take(&mut t.cells) {
+            if let (Some(&r), Some(&k)) =
+                (old.rows.get(c.row as usize), old.cols.get(c.col as usize))
+            {
+                by_id.insert((r, k), c);
+            }
+        }
+        let mut cells = Vec::with_capacity(lay.anchors.len().max(1));
+        for &a in &lay.anchors {
+            let (rid, cid) = (lay.rows[a.0], lay.cols[a.1]);
+            let key = cell_key(rid, cid);
+            let after = cell_story(st, &key, keys);
+            let (mut cell, before) = match by_id.remove(&(rid, cid)) {
+                Some(c) => {
+                    let before = match self.old_story.get(&key) {
+                        Some(Some(d)) => d.clone(),
+                        Some(None) => {
+                            paras_to_delta(&[Paragraph::new_empty()], keys, &mut |_, _, _| 0)
+                        }
+                        None => after.clone(),
+                    };
+                    (c, before)
+                }
+                None => {
+                    let c = Cell::new_empty(0, 0, 0, 0, 0);
+                    let before = paras_to_delta(&c.paragraphs, keys, &mut |_, _, _| 0);
+                    (c, before)
+                }
+            };
+            self.cell_paras(&mut cell.paragraphs, &before, &after)?;
+            for name in CELL_PROPS {
+                let v = lay.prop(st, a, name, keys);
+                let bf = if name == "bf" { bf_id(&v, keys)? } else { 0 };
+                set_cell_prop(&mut cell, name, &v, bf)?;
+            }
+            cell.row = a.0 as u16;
+            cell.col = a.1 as u16;
+            cells.push(cell);
+        }
+        if lay.is_empty() {
+            // 동시 지우기로 행이나 열이 하나도 없으면 빈 칸 하나로 둔다(잡기는 이 칸을 상태와 같다고 본다).
+            cells.push(Cell::new_empty(0, 0, DEFAULT_SIZE, DEFAULT_SIZE, 0));
+            t.row_count = 1;
+            t.col_count = 1;
+        } else {
+            t.row_count = lay.rows.len() as u16;
+            t.col_count = lay.cols.len() as u16;
+        }
+        t.cells = cells;
+        for name in TABLE_PROPS {
+            if let Some(v) = st.reg.0.get(&table_reg(tid, name)) {
+                set_table_prop(t, name, v, &mut |v| bf_id(v, keys))?;
+            }
+        }
+        // `Table::insert_row` 끝과 같은 정리.
+        t.rebuild_row_sizes();
+        t.cells.sort_by_key(|c| (c.row, c.col));
+        t.rebuild_grid();
+        // 개체 크기는 상태 값(`obj`)이 기준이다. 다만 동시 구조 편집이 만나 행·열 배치가 달라졌거나
+        // 칸 폭 합이 개체 폭과 어긋나면 표 명령들처럼 칸에서 다시 잰다(다시 열 때 마지막 열이 늘어나지
+        // 않게). 이렇게 바뀐 개체 속성은 받은 쪽이 곧바로 잡아 보내고, 모든 쪽이 같은 값으로 모인다.
+        if lay != old {
+            t.update_ctrl_dimensions();
+        } else if t.base_grid_column_widths().iter().sum::<u32>() != t.common.width {
+            let h = t.common.height;
+            t.update_ctrl_dimensions();
+            t.sync_ctrl_height(h);
+        }
+        t.layout_page_break_cache = Default::default();
+        Ok(())
+    }
 }
 
 #[cfg(test)]

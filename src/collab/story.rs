@@ -342,5 +342,25 @@ pub fn obj_ids(d: &Delta) -> Vec<u64> {
         .collect()
 }
 
+/// 스토리 Delta의 (개체 id, 종류)를 나타나는 순서대로.
+pub fn obj_kinds(d: &Delta) -> Vec<(u64, String)> {
+    d.ops()
+        .iter()
+        .filter_map(|op| match op {
+            Op::Insert {
+                ins: Insert::Embed(v),
+                ..
+            } => Some((
+                v.get("o").and_then(Value::as_u64)?,
+                v.get("k")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests;
