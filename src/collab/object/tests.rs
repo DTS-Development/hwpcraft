@@ -322,7 +322,7 @@ fn concurrent_memos_at_same_spot_both_survive() {
 }
 
 /// 개체를 넣고 고치고 지우는 무작위 편집.
-fn object_edit(core: &mut DocumentCore, rng: &mut Rng) {
+pub(crate) fn object_edit(core: &mut DocumentCore, rng: &mut Rng) {
     let paras = &core.document.sections[0].paragraphs;
     let pi = rng.below(paras.len());
     let len = paras[pi].text.chars().count();

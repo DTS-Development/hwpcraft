@@ -5,7 +5,7 @@ use craft_collab_ot::sim::Rng;
 
 /// 모든 쪽이 똑같이 만든 시작 문서: 두 문단, 각주 둘, 굵게. 각주는 나누기·합치기·지우기로 문단
 /// 사이를 옮겨 다닌다.
-fn base() -> DocumentCore {
+pub(crate) fn base() -> DocumentCore {
     let mut core = DocumentCore::new_empty();
     core.create_blank_document_native().expect("빈 문서");
     core.insert_text_native(0, 0, 0, "가나다 abc 😀끝").unwrap();
@@ -144,7 +144,7 @@ const PARA_LOOKS: &[&str] = &[
 ];
 
 /// 문단 하나를 마구 고친다(본문 글·문단 나누기/합치기·글자/문단 모양).
-fn random_edit(core: &mut DocumentCore, rng: &mut Rng) {
+pub(crate) fn random_edit(core: &mut DocumentCore, rng: &mut Rng) {
     const BITS: [&str; 6] = ["a", "가", "😀", "\t", " ", "xyz"];
     let paras = &core.document.sections[0].paragraphs;
     let pi = rng.below(paras.len());

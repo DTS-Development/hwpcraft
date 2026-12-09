@@ -126,6 +126,21 @@ fn texts(core: &DocumentCore) -> Vec<String> {
         .collect()
 }
 
+/// 본문 표 칸 글(표마다 칸 순서대로).
+fn cell_texts(core: &DocumentCore) -> Vec<String> {
+    let mut out = Vec::new();
+    for p in &core.document.sections[0].paragraphs {
+        for c in &p.controls {
+            if let crate::model::control::Control::Table(t) = c {
+                for cell in &t.cells {
+                    out.push(cell.paragraphs.iter().map(|q| q.text.as_str()).collect::<Vec<_>>().join("\n"));
+                }
+            }
+        }
+    }
+    out
+}
+
 fn pictures(core: &DocumentCore) -> usize {
     core.document.sections[0]
         .paragraphs
@@ -436,3 +451,428 @@ fn a_null_register_value_crosses_the_wire() {
     let ops = vec![HwpOp::Reg(RegOp::set("t:1:cap", Value::Null)), HwpOp::Reg(RegOp::del("t:1:x"))];
     assert_eq!(wire_in(wire_out(&ops)).unwrap(), ops);
 }
+
+// ───────────────────────────── i: 세션 퍼즈 ─────────────────────────────
+
+use craft_collab_ot::sim::Rng;
+
+/// 퍼즈용 서버 흉내. 참가자마다 못 받은 항목을 마구 나눠 주고, 메시지는 모두 문자열 JSON을 거친다(선 형식).
+struct Wire {
+    log: Vec<(u64, usize, Value)>,
+    seen: Vec<usize>,
+    next_id: u64,
+    /// rev마다 처음 본 확정 상태(모든 쪽이 같아야 한다).
+    at: std::collections::HashMap<u64, HwpDoc>,
+}
+
+/// 호스트가 주고받는 꼴 그대로: 문자열로 바꿨다 다시 읽는다.
+fn wire(m: &Value) -> Value {
+    serde_json::from_str(&m.to_string()).unwrap()
+}
+
+/// 목록마다 원소 id가 한 번씩만 있다.
+fn unique_ids(d: &HwpDoc) -> bool {
+    d.seqs.values().all(|s| {
+        let mut ids: Vec<u64> = s.0.iter().map(|e| e.0).collect();
+        let n = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.len() == n
+    })
+}
+
+fn healthy(p: &mut Peer, seed: u64, at: &str) {
+    if p.s.resyncing() {
+        let why: Vec<Value> = p.s.take_outbox().into_iter().filter(|m| m["type"] == "hwpcraft:collab-resync").collect();
+        panic!("seed {seed} {at}: resync에 빠졌다 {why:?}");
+    }
+    let n = p.s.take_notices();
+    assert!(n.is_empty(), "seed {seed} {at}: 안내 {n:?}");
+}
+
+impl Wire {
+    /// 보낼 것을 받아 적는다(임대 청은 곧바로 들어준다, 겹치지 않는 범위로).
+    fn collect(&mut self, c: usize, p: &mut Peer, read_only: bool) {
+        p.s.pump(0.0);
+        for m in p.s.take_outbox() {
+            let m = wire(&m);
+            match m["type"].as_str().unwrap() {
+                "hwpcraft:collab-id-lease" => {
+                    assert!(!read_only, "보기 전용이 임대를 청했다");
+                    let from = self.next_id.max(m["minFrom"].as_u64().unwrap_or(0));
+                    self.next_id = from + LEASE;
+                    let g = json!({ "type": "hwpcraft:collab-ids", "from": from, "count": LEASE });
+                    p.s.message(&mut p.core, &wire(&g), 0.0);
+                }
+                "hwpcraft:collab-changed" => {
+                    assert!(!read_only, "보기 전용이 편집을 보냈다");
+                    assert_eq!(m["kind"], "ops");
+                    self.log.push((m["baseRev"].as_u64().unwrap(), c, m));
+                }
+                t => panic!("뜻밖의 메시지 {t}"),
+            }
+        }
+    }
+
+    /// 못 받은 것 중 앞에서 `n`개를 한 collab-apply로 준다.
+    fn deliver(&mut self, c: usize, p: &mut Peer, n: usize) {
+        let from = self.seen[c];
+        let to = from.saturating_add(n).min(self.log.len());
+        if from == to {
+            return;
+        }
+        let changes: Vec<Value> = self.log[from..to]
+            .iter()
+            .enumerate()
+            .map(|(i, (base, who, m))| {
+                json!({ "rev": from + i + 1, "baseRev": base, "own": *who == c, "seq": m["seq"], "data": m["data"] })
+            })
+            .collect();
+        self.seen[c] = to;
+        let m = json!({ "type": "hwpcraft:collab-apply", "changes": changes });
+        p.s.message(&mut p.core, &wire(&m), 0.0);
+        if !p.s.resyncing() {
+            assert!(unique_ids(&p.s.confirmed), "{c}번 확정 상태에 같은 id가 두 번 있다(rev {})", p.s.rev());
+            let want = self.at.entry(p.s.rev()).or_insert_with(|| p.s.confirmed.clone());
+            assert!(same_but_formats(want, &p.s.confirmed), "{c}번 확정 상태가 rev {}에서 갈렸다: {:?}", p.s.rev(), state_diff(want, &p.s.confirmed));
+        }
+    }
+
+    /// 다 보내고 다 받아 모은다. `first_late` 번부터는 저장본으로 늦게 연 사람이다.
+    fn settle(&mut self, peers: &mut [Peer], ro: &[bool], seed: u64, first_late: usize) {
+        for round in 0.. {
+            assert!(round < 30, "seed {seed}: 모이지 않는다");
+            for c in 0..peers.len() {
+                self.collect(c, &mut peers[c], ro[c]);
+            }
+            for c in 0..peers.len() {
+                self.deliver(c, &mut peers[c], usize::MAX);
+                healthy(&mut peers[c], seed, &format!("settle {c}/{first_late}"));
+            }
+            if peers.iter().all(|p| !p.s.sc.has_pending() && !p.s.waiting())
+                && self.seen.iter().all(|&s| s == self.log.len())
+            {
+                break;
+            }
+        }
+        let first = peers[0].s.st.canon();
+        for (c, p) in peers.iter_mut().enumerate() {
+            assert_eq!(p.s.st.canon(), first, "seed {seed}: {c}번 상태가 모이지 않았다");
+            let d = state_diff(&p.s.confirmed, &p.s.st);
+            assert!(d.is_empty(), "seed {seed}: 확정 상태가 문서 상태와 다르다 {d:?}");
+            // 문서가 상태와 같고, 저장해 다시 열어도 같다.
+            let again = capture(&mut p.s.st.clone(), &mut p.core, &mut Counter(SCRATCH_IDS)).unwrap();
+            // 알려진 편차: 저장본으로 연 쪽 칸 문단은 파일에서 읽은 줄 배치를 갖고, 다른 쪽이 상태로 만든 칸은 아직
+            // 짜지 않은 기본값이다. 저장할 때 키우는 표 높이(`t:<표>:obj`)를 그만큼 다르게 잴 수 있다(상태는 같다).
+            let known = |op: &HwpOp| matches!(op, HwpOp::Reg(r) if r.key.starts_with("t:") && r.key.ends_with(":obj"));
+            assert!(
+                again.is_empty() || (c >= first_late && again.iter().all(known)),
+                "seed {seed}: {c}번 문서가 상태와 다르다 {again:?}"
+            );
+            let bytes = p.core.export_hwp_native().unwrap();
+            let mut re = DocumentCore::from_bytes(&bytes).unwrap();
+            let ops = capture(&mut p.s.st.clone(), &mut re, &mut Counter(SCRATCH_IDS)).unwrap();
+            assert!(
+                ops.is_empty() || (c >= first_late && ops.iter().all(known)),
+                "seed {seed}: {c}번 저장본이 상태와 다르다 {ops:?}"
+            );
+        }
+        let t = (texts(&peers[0].core), cell_texts(&peers[0].core));
+        for p in &peers[1..] {
+            assert_eq!((texts(&p.core), cell_texts(&p.core)), t, "seed {seed}: 글이 다르다");
+        }
+    }
+}
+
+/// 2~`max`명이 명령·되돌리기·다시 하기를 섞어 하고, 서버 순서는 지키되 누가 언제 얼마나 받는지는 마구 섞는다.
+/// 중간에 저장본(snapshot)으로 늦게 들어오는 사람, 보기 전용 참가자도 섞는다. 끝에 다 모은 뒤 되돌리기를 더 해 본다.
+fn session_fuzz(
+    seeds: std::ops::Range<u64>,
+    max: usize,
+    steps: usize,
+    base: fn() -> DocumentCore,
+    edit: fn(&mut DocumentCore, &mut Rng),
+) {
+    for seed in seeds {
+        let mut rng = Rng::new(seed);
+        let n = 2 + rng.below(max - 1);
+        let mut peers: Vec<Peer> = (0..n).map(|_| peer(base(), 0, &Value::Null, false)).collect();
+        // 셋 중 하나는 마지막 사람이 보기 전용.
+        let mut ro = vec![false; n];
+        if n > 2 && seed % 3 == 0 {
+            ro[n - 1] = true;
+            peers[n - 1] = peer(base(), 0, &Value::Null, true);
+        }
+        let mut w = Wire { log: Vec::new(), seen: vec![0; n], next_id: 1_000_000, at: Default::default() };
+        let mut last_edit = vec![false; n];
+        for step in 0..steps {
+            let c = rng.below(peers.len());
+            let room = peers.len() < max;
+            let p = &mut peers[c];
+            match rng.below(12) {
+                0..=4 if !ro[c] => {
+                    edit(&mut p.core, &mut rng);
+                    // 이어 친 글처럼 앞 단계에 합치기도 한다.
+                    let merge = last_edit[c] && rng.chance(1, 4);
+                    p.s.edited(&mut p.core, merge, 0.0);
+                    last_edit[c] = true;
+                }
+                5 if !ro[c] => {
+                    p.s.undo(&mut p.core, false);
+                    last_edit[c] = false;
+                }
+                6 if !ro[c] => {
+                    p.s.undo(&mut p.core, true);
+                    last_edit[c] = false;
+                }
+                7 | 8 => w.collect(c, p, ro[c]),
+                9 | 10 => {
+                    let k = 1 + rng.below(3);
+                    w.deliver(c, p, k);
+                }
+                11 if room && !p.s.waiting() && !ro[c] => {
+                    // 늦게 들어온다: 남의 확정 저장본으로 열고 그 rev부터 받는다.
+                    let pending = p.s.st != p.s.confirmed;
+                    let (bytes, meta, rev) = p
+                        .s
+                        .snapshot(&p.core, false)
+                        .unwrap_or_else(|e| panic!("seed {seed} step {step}: 저장본 {e} (미확정 {pending})"));
+                    let meta = wire(&meta);
+                    // 저장본 + meta(id 표·숨은 자료)로 연 상태는 확정 상태와 같다(맞춤은 그 뒤 따로 나간다).
+                    let ok = same_but_formats(
+                        &open_with(&mut DocumentCore::from_bytes(&bytes).unwrap(), &meta).unwrap(),
+                        &p.s.confirmed,
+                    );
+                    // 서버는 floor(여기선 0) 뒤 로그를 다시 보내 준다: 이미 가진 rev는 변환 재료만 채운다.
+                    let mut core = DocumentCore::from_bytes(&bytes).unwrap();
+                    let s = Session::start(&mut core, rev, Some(0), &meta, false).unwrap();
+                    let late = Peer { core, s };
+                    assert!(
+                        ok,
+                        "seed {seed} step {step}: 저장본으로 연 상태 ≠ 확정 상태"
+                    );
+                    peers.push(late);
+                    ro.push(false);
+                    last_edit.push(false);
+                    w.seen.push(0);
+                    continue;
+                }
+                _ => {}
+            }
+            healthy(&mut peers[c], seed, &format!("step {step}"));
+        }
+        w.settle(&mut peers, &ro, seed, n);
+        // 다 모은 뒤에도 각자 되돌리기·다시 하기를 몇 번 하고 다시 모은다.
+        for _ in 0..2 {
+            for c in 0..peers.len() {
+                if ro[c] {
+                    continue;
+                }
+                for _ in 0..1 + rng.below(4) {
+                    let redo = rng.chance(1, 4);
+                    let p = &mut peers[c];
+                    p.s.undo(&mut p.core, redo);
+                }
+                healthy(&mut peers[c], seed, "끝 되돌리기");
+            }
+            w.settle(&mut peers, &ro, seed, n);
+        }
+    }
+}
+
+#[test]
+fn session_fuzz_text_and_formats() {
+    session_fuzz(0..40, 4, 80, crate::collab::engine::tests::base, crate::collab::engine::tests::random_edit);
+}
+
+#[test]
+fn session_fuzz_tables() {
+    session_fuzz(0..30, 4, 80, crate::collab::table::tests::table_doc, crate::collab::table::tests::random_table_edit);
+}
+
+#[test]
+fn session_fuzz_objects() {
+    session_fuzz(0..30, 4, 70, crate::collab::object::tests::object_doc, crate::collab::object::tests::object_edit);
+}
+
+
+// ───── i: 정해 둔 충돌(내가 고친 칸·개체를 남이 지우고, 나는 되돌린다 등) ─────
+
+fn group(n: usize, base: fn() -> DocumentCore) -> (Wire, Vec<Peer>) {
+    let peers = (0..n).map(|_| peer(base(), 0, &Value::Null, false)).collect();
+    (Wire { log: Vec::new(), seen: vec![0; n], next_id: 1_000_000, at: Default::default() }, peers)
+}
+
+/// 다 주고받아 모으고 검사한다(`first_late`번부터 늦게 연 사람).
+fn sync(w: &mut Wire, peers: &mut [Peer], first_late: usize) {
+    let ro = vec![false; peers.len()];
+    w.settle(peers, &ro, 0, first_late);
+}
+
+/// 편집을 상태에 잡고 바로 보낼 묶음에 넣는다(아직 아무도 받지 않음).
+fn act(w: &mut Wire, c: usize, p: &mut Peer, f: impl FnOnce(&mut DocumentCore)) {
+    f(&mut p.core);
+    p.s.edited(&mut p.core, false, 0.0);
+    healthy(p, 0, "편집");
+    w.collect(c, p, false);
+}
+
+fn undo_now(w: &mut Wire, c: usize, p: &mut Peer, redo: bool) {
+    assert!(p.s.undo(&mut p.core, redo), "{c}번: 되돌릴 것이 없다");
+    healthy(p, 0, "되돌리기");
+    w.collect(c, p, false);
+}
+
+fn table_of(core: &DocumentCore) -> (usize, usize, u16, u16) {
+    let (pi, ci) = crate::collab::table::tests::find_table(core);
+    let crate::model::control::Control::Table(t) = &core.document.sections[0].paragraphs[pi].controls[ci] else {
+        unreachable!()
+    };
+    (pi, ci, t.row_count, t.col_count)
+}
+
+#[test]
+fn my_cell_edit_vs_their_row_delete_then_my_undo() {
+    for mine_first in [true, false] {
+        let (mut w, mut peers) = group(2, crate::collab::table::tests::table_doc);
+        let (pi, ci, ..) = table_of(&peers[0].core);
+        let (a, b) = peers.split_at_mut(1);
+        let type_in = |c: &mut DocumentCore| {
+            // 2행 3열: 칸 3은 둘째 행 첫 칸.
+            c.insert_text_in_cell_native(0, pi, ci, 3, 0, 0, "내 글").unwrap();
+        };
+        let del_row = |c: &mut DocumentCore| {
+            c.delete_table_row_native(0, pi, ci, 1).unwrap();
+        };
+        if mine_first {
+            act(&mut w, 0, &mut a[0], type_in);
+            act(&mut w, 1, &mut b[0], del_row);
+        } else {
+            act(&mut w, 1, &mut b[0], del_row);
+            act(&mut w, 0, &mut a[0], type_in);
+        }
+        sync(&mut w, &mut peers, 2);
+        assert_eq!(table_of(&peers[0].core).2, 1, "지운 행은 지워진 채다");
+        // 내 되돌리기는 지워진 행을 살리지 않는다(내 것이 아님) — 문제없이 지나가야 한다.
+        undo_now(&mut w, 0, &mut peers[0], false);
+        sync(&mut w, &mut peers, 2);
+        // 지운 쪽이 되돌리면 행이 한 번만 돌아온다. 내 글은 되돌렸으니 없다.
+        undo_now(&mut w, 1, &mut peers[1], false);
+        sync(&mut w, &mut peers, 2);
+        assert_eq!(table_of(&peers[0].core).2, 2, "행이 한 번 돌아온다");
+        assert!(!cell_texts(&peers[0].core).concat().contains("내 글"), "{:?}", cell_texts(&peers[0].core));
+        // 다시 하기도 모인다.
+        undo_now(&mut w, 0, &mut peers[0], true);
+        sync(&mut w, &mut peers, 2);
+    }
+}
+
+#[test]
+fn my_object_edit_vs_their_delete_then_my_undo() {
+    let (mut w, mut peers) = group(3, crate::collab::object::tests::object_doc);
+    // 글상자: 본문 둘째 문단의 글상자 도형.
+    let (pi, ci) = {
+        let paras = &peers[0].core.document.sections[0].paragraphs;
+        paras
+            .iter()
+            .enumerate()
+            .find_map(|(pi, p)| {
+                p.controls.iter().position(|c| match c {
+                    crate::model::control::Control::Shape(s) => s.drawing().is_some_and(|d| d.text_box.is_some()),
+                    _ => false,
+                })
+                .map(|ci| (pi, ci))
+            })
+            .expect("글상자")
+    };
+    let pic = peers[0].core.document.sections[0].paragraphs[pi]
+        .controls
+        .iter()
+        .position(|c| matches!(c, crate::model::control::Control::Picture(_)))
+        .expect("그림");
+    let (a, rest) = peers.split_at_mut(1);
+    let (b, c) = rest.split_at_mut(1);
+    act(&mut w, 0, &mut a[0], |d| {
+        d.insert_text_in_cell_by_path(0, pi, &[(ci, 0, 0)], 0, "내 글").unwrap();
+    });
+    act(&mut w, 2, &mut c[0], |d| {
+        d.set_picture_properties_native(0, pi, pic, r#"{"width":5000}"#).unwrap();
+    });
+    // 글상자를 지운다(그림보다 뒤라 그림 자리는 그대로).
+    act(&mut w, 1, &mut b[0], |d| {
+        d.delete_control_native(0, pi, ci).unwrap();
+    });
+    act(&mut w, 1, &mut b[0], |d| {
+        d.delete_control_native(0, pi, pic).unwrap();
+    });
+    sync(&mut w, &mut peers, 3);
+    undo_now(&mut w, 0, &mut peers[0], false);
+    undo_now(&mut w, 2, &mut peers[2], false);
+    sync(&mut w, &mut peers, 3);
+    // 지운 쪽이 다 되돌리면 개체가 하나씩 돌아온다.
+    undo_now(&mut w, 1, &mut peers[1], false);
+    undo_now(&mut w, 1, &mut peers[1], false);
+    sync(&mut w, &mut peers, 3);
+    assert_eq!(pictures(&peers[0].core), pictures(&crate::collab::object::tests::object_doc()));
+}
+
+#[test]
+fn two_delete_the_same_row_and_both_undo() {
+    for apart in [true, false] {
+        let (mut w, mut peers) = group(3, crate::collab::table::tests::table_doc);
+        let (pi, ci, ..) = table_of(&peers[0].core);
+        for c in 0..2 {
+            act(&mut w, c, &mut peers[c], |d| {
+                d.delete_table_row_native(0, pi, ci, 1).unwrap();
+            });
+        }
+        act(&mut w, 2, &mut peers[2], |d| {
+            d.insert_text_in_cell_native(0, pi, ci, 0, 0, 0, "셋째").unwrap();
+        });
+        sync(&mut w, &mut peers, 3);
+        assert_eq!(table_of(&peers[0].core).2, 1);
+        // apart: 한쪽 되돌리기를 다 받은 뒤 다른 쪽이 되돌린다. 아니면 둘이 동시에 되돌린다.
+        undo_now(&mut w, 0, &mut peers[0], false);
+        if apart {
+            sync(&mut w, &mut peers, 3);
+        }
+        undo_now(&mut w, 1, &mut peers[1], false);
+        sync(&mut w, &mut peers, 3);
+        assert_eq!(table_of(&peers[0].core).2, 2, "apart {apart}: 행이 한 번만 돌아온다");
+    }
+}
+
+#[test]
+fn a_late_joiner_with_hidden_state_follows_merge_split_and_row_undo() {
+    let (mut w, mut peers) = group(2, crate::collab::table::tests::table_doc);
+    let (pi, ci, ..) = table_of(&peers[0].core);
+    // 합쳐서 덮인 칸 글, 지운 행의 칸은 문서에 없고 상태에만 남는다(숨은 자료).
+    act(&mut w, 0, &mut peers[0], |d| {
+        d.merge_table_cells_native(0, pi, ci, 0, 0, 0, 1).unwrap();
+    });
+    act(&mut w, 1, &mut peers[1], |d| {
+        d.delete_table_row_native(0, pi, ci, 1).unwrap();
+    });
+    sync(&mut w, &mut peers, 2);
+    let (bytes, meta, rev) = peers[0].s.snapshot(&peers[0].core, false).unwrap();
+    let meta = wire(&meta);
+    assert!(meta.get("hidden").is_some(), "숨은 자료가 실린다: {meta}");
+    let mut core = DocumentCore::from_bytes(&bytes).unwrap();
+    let s = Session::start(&mut core, rev, Some(0), &meta, false).unwrap();
+    let mut late = Peer { core, s };
+    assert!(same_but_formats(&late.s.st, &peers[0].s.confirmed), "연 상태 = 확정 상태");
+    let left = capture(&mut late.s.st.clone(), &mut late.core, &mut Counter(SCRATCH_IDS)).unwrap();
+    assert!(left.is_empty(), "연 문서 = 연 상태 {left:?}");
+    peers.push(late);
+    w.seen.push(0);
+    sync(&mut w, &mut peers, 2);
+    // 늦게 온 쪽이 나누고, 지운 쪽이 행을 되돌린다: 숨어 있던 칸이 다시 나타난다.
+    act(&mut w, 2, &mut peers[2], |d| {
+        d.split_table_cell_native(0, pi, ci, 0, 0).unwrap();
+    });
+    undo_now(&mut w, 1, &mut peers[1], false);
+    sync(&mut w, &mut peers, 2);
+    assert_eq!(table_of(&peers[2].core).2, 2);
+    assert!(cell_texts(&peers[2].core).concat().contains("칸4"), "{:?}", cell_texts(&peers[2].core));
+}
+

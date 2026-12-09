@@ -20,10 +20,10 @@ use serde_json::{json, Value};
 use super::cursor::{shift, Pos};
 use super::engine::{apply_local, apply_remote, body_key, capture, capture_step, open_state, SECS};
 use super::history::History;
-use super::object::inner_key;
+use super::object::{inner_key, inner_owner};
 use super::state::{text_op, Counter, HwpDoc, HwpOp, IdGen, KeyedSeq};
-use super::story::obj_ids;
-use super::table::{cell_key, cols_key, rows_key};
+use super::story::{obj_ids, obj_kinds};
+use super::table::{cell_key, cols_key, rows_key, Layout};
 use crate::document_core::DocumentCore;
 
 /// 메시지 접두어.
@@ -446,8 +446,12 @@ impl Session {
             bytes = export(&snap)?;
             snap = reopen(&bytes)?;
         }
-        let ids = id_table(&self.confirmed, &mut snap)?;
-        Ok((bytes, json!({ "ids": ids }), self.sc.rev()))
+        let (ids, hidden) = id_table(&self.confirmed, &mut snap)?;
+        let mut meta = json!({ "ids": ids });
+        if !hidden.is_empty() {
+            meta["hidden"] = wire_out(&hidden);
+        }
+        Ok((bytes, meta, self.sc.rev()))
     }
 
     // ───────────────────────────── 안쪽 ─────────────────────────────
@@ -695,6 +699,18 @@ fn op_bytes(op: &HwpOp) -> usize {
 
 /// meta의 id 표(있으면)로 처음 상태를 만든다.
 fn open_with(core: &mut DocumentCore, meta: &Value) -> Result<HwpDoc, String> {
+    let mut st = open_ids(core, meta)?;
+    // 저장본에 담기지 않는 숨은 자료(아래 [`id_table`]): 문서에 닿지 않으니 상태에만 얹는다.
+    if let Some(h) = meta.get("hidden") {
+        let ops = wire_in(h.clone()).ok_or("meta.hidden을 읽지 못했다")?;
+        for op in &ops {
+            st.apply(op).map_err(|e| format!("meta.hidden: {e}"))?;
+        }
+    }
+    Ok(st)
+}
+
+fn open_ids(core: &mut DocumentCore, meta: &Value) -> Result<HwpDoc, String> {
     match meta.get("ids").and_then(Value::as_array) {
         Some(a) => {
             let t: Vec<u64> = a
@@ -715,19 +731,116 @@ pub fn max_id(st: &HwpDoc) -> u64 {
 }
 
 /// 저장본 meta의 id 표: `snap`(확정 상태로 만든 문서)을 처음 열 때 문서 순서로 뽑는 id마다 방의 id.
-/// 그 표로 다시 열면 `live`와 같은 상태가 되는지 확인한다.
-pub fn id_table(live: &HwpDoc, snap: &mut DocumentCore) -> Result<Vec<u64>, String> {
+/// 그 표로 다시 열면 `live`와 같은 상태가 되는지 확인한다. 저장본에 담기지 않는 숨은 자료(덮인 칸·지운
+/// 행과 개체가 남긴 값, 쓰지 않는 그림 자료: 되돌리기·칸 나누기로 다시 드러날 수 있다)는 op로 함께 준다.
+/// 문서에 닿는 자료가 다르면 저장·다시 열기의 잘못이라 실패한다.
+pub fn id_table(live: &HwpDoc, snap: &mut DocumentCore) -> Result<(Vec<u64>, Vec<HwpOp>), String> {
     let fresh = open_state(snap, &mut Counter(0))?;
     let map = pair_ids(live, &fresh);
     let n = max_id(&fresh);
     let table: Vec<u64> = (1..=n)
         .map(|k| map.get(&k).copied().unwrap_or(SCRATCH_IDS + k))
         .collect();
-    let again = open_state(snap, &mut TableIds(table.iter()))?;
-    if !same_but_formats(&again, live) {
-        return Err("저장본을 id 표로 다시 열어도 확정 상태와 같지 않다".into());
+    let mut again = open_state(snap, &mut TableIds(table.iter()))?;
+    let reach = Reach::of(live);
+    let hidden: Vec<HwpOp> = state_diff(&again, live)
+        .into_iter()
+        .filter(|op| !op_key(op).starts_with(super::formats::K_PREFIX))
+        .collect();
+    // 문서에 닿는 자료는 저장본과 같아야 한다. 다만 다시 재는 표 값, 행·열 목록의 기본 크기 값(id는 같고
+    // 넣을 때 적은 값만 다름), 행이나 열이 다 지워져 자리 칸 하나로 보이는 표의 남은 목록은 상태 값을 함께 싣는다.
+    let same_ids = |k: &str| {
+        let Some(t) = k.strip_prefix("rows:").or_else(|| k.strip_prefix("cols:")) else {
+            return false;
+        };
+        let empty = |pre: &str| live.seq_ids(&format!("{pre}{t}")).is_empty();
+        again.seq_ids(k) == live.seq_ids(k) || empty("rows:") || empty("cols:")
+    };
+    if let Some(op) = hidden.iter().find(|op| {
+        let k = op_key(op);
+        reach.live(k) && !settle_key(k) && !same_ids(k)
+    }) {
+        return Err(format!("저장본을 id 표로 다시 열어도 확정 상태와 같지 않다({})", op_key(op)));
     }
-    Ok(table)
+    for op in &hidden {
+        again.apply(op).map_err(|e| e.to_string())?;
+    }
+    if !same_but_formats(&again, live) {
+        return Err("저장본과 숨은 자료로 확정 상태를 만들지 못했다".into());
+    }
+    Ok((table, hidden))
+}
+
+/// 저장할 때 다시 재는 표 값(넘친 높이·칸 크기·span). 확정 상태가 아직 그 맞춤을 받기 전이면 저장본과 다를 수
+/// 있다: 상태 값을 숨은 자료로 실어 보내면 연 쪽도 다른 쪽과 같은 맞춤을 낸다.
+fn settle_key(key: &str) -> bool {
+    (key.starts_with("t:") && key.ends_with(":obj"))
+        || (key.starts_with("c:") && [":w", ":h", ":span", ":extra"].iter().any(|s| key.ends_with(s)))
+}
+
+fn op_key(op: &HwpOp) -> &str {
+    match op {
+        HwpOp::Text(t) => &t.key,
+        HwpOp::Reg(r) => &r.key,
+        HwpOp::Seq(s) => &s.key,
+    }
+}
+
+/// 구역 본문에서 닿는 개체·표·칸. 문서에 보이는 자료와 숨은 자료를 가른다.
+struct Reach {
+    objs: std::collections::BTreeSet<u64>,
+    tables: std::collections::BTreeSet<u64>,
+    cells: std::collections::BTreeSet<String>,
+}
+
+impl Reach {
+    fn of(st: &HwpDoc) -> Reach {
+        let mut r = Reach { objs: Default::default(), tables: Default::default(), cells: Default::default() };
+        let mut todo: Vec<String> = st.seq_ids(SECS).into_iter().map(body_key).collect();
+        while let Some(key) = todo.pop() {
+            for (id, kind) in obj_kinds(&st.story(&key)) {
+                if !r.objs.insert(id) {
+                    continue;
+                }
+                let pre = inner_key(id, "");
+                todo.extend(st.text.0.keys().filter(|k| k.starts_with(&pre)).cloned());
+                if kind == "tbl" {
+                    r.tables.insert(id);
+                    let lay = Layout::of(st, id);
+                    for &(y, x, _, _) in &lay.anchors {
+                        let k = cell_key(lay.rows[y], lay.cols[x]);
+                        todo.push(k.clone());
+                        r.cells.insert(k);
+                    }
+                }
+            }
+        }
+        r
+    }
+
+    /// 열쇠가 문서에 닿는가. 그림 자료(`bin:`, 내용이 이름)는 숨은 자료로 본다. 모르는 꼴은 닿는다고 본다.
+    fn live(&self, key: &str) -> bool {
+        let num = |s: &str| s.split(':').next().and_then(|n| n.parse::<u64>().ok());
+        if key.starts_with("bin:") {
+            return false;
+        }
+        if let Some(rest) = key.strip_prefix("o:") {
+            return num(rest).is_none_or(|id| self.objs.contains(&id));
+        }
+        if key.starts_with("x:") {
+            return inner_owner(key).is_none_or(|id| self.objs.contains(&id));
+        }
+        for pre in ["t:", "rows:", "cols:"] {
+            if let Some(rest) = key.strip_prefix(pre) {
+                return num(rest).is_none_or(|id| self.tables.contains(&id));
+            }
+        }
+        if let Some(rest) = key.strip_prefix("c:") {
+            let cell = rest.split(':').next().unwrap_or_default();
+            return self.cells.contains(&format!("c:{cell}"));
+        }
+        true
+    }
 }
 
 /// 서식 내용(`k:`)은 문서가 쓰지 않는 것도 남아 있을 수 있어 빼고 비교한다(내용이 이름이라 무해하다).

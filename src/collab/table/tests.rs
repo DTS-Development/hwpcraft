@@ -487,7 +487,7 @@ fn new_and_nested_tables_travel() {
 }
 
 /// 표를 고치는 명령 하나를 마구 고른다(본문 글도 가끔).
-fn random_table_edit(core: &mut DocumentCore, rng: &mut Rng) {
+pub(crate) fn random_table_edit(core: &mut DocumentCore, rng: &mut Rng) {
     const BITS: [&str; 4] = ["a", "가", "😀", " "];
     let Some((p, i)) = core.document.sections[0]
         .paragraphs

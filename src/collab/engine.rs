@@ -433,10 +433,11 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
             }
             let held = table.is_some() || inner_owner(key).is_some();
             if let (true, HwpOp::Text(t)) = (held, op) {
-                // 상태에 없는 칸·그릇 글(기본 빈 문단)은 None으로 둔다: `st.story`의 빈 글과 다르다.
+                // 상태에 없는 칸·그릇 글(기본 빈 문단)은 None으로 둔다: `st.story`의 빈 글과 다르다. 글을 다 지워
+                // 빈 채로 남은 것도 같다(문서는 기본 빈 문단을 갖는다).
                 old_story
                     .entry(t.key.clone())
-                    .or_insert_with(|| st.text.0.get(&t.key).cloned());
+                    .or_insert_with(|| st.text.0.get(&t.key).filter(|d| !d.is_empty()).cloned());
                 if table.is_none() {
                     inner.insert(t.key.clone());
                 }

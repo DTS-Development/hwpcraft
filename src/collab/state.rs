@@ -59,6 +59,18 @@ impl Transform for HwpOp {
                 .into_iter()
                 .map(HwpOp::Reg)
                 .collect(),
+            // 같은 원소를 둘이 함께 다시 넣었다(같은 행을 함께 지운 둘이 다 되돌림 등): id가 두 번 들어가지 않게
+            // 서버 순서가 앞선 쪽 자리·값을 남긴다. 늦은 쪽은 할 일이 없고, 앞선 쪽은 이미 들어간 원소를 제 자리·값으로 바꾼다.
+            (
+                HwpOp::Seq(KeyedSeq { key, op: SeqOp::Ins { i, id, v } }),
+                HwpOp::Seq(KeyedSeq { key: k2, op: SeqOp::Ins { i: j, id: id2, .. } }),
+            ) if key == k2 && id == id2 => {
+                if !a_first {
+                    return vec![];
+                }
+                let seq = |op| HwpOp::Seq(KeyedSeq { key: key.clone(), op });
+                vec![seq(SeqOp::Del { i: *j, id: *id }), seq(SeqOp::Ins { i: *i, id: *id, v: v.clone() })]
+            }
             (HwpOp::Seq(a), HwpOp::Seq(b)) if a.key == b.key => {
                 a.op.transform(&b.op, a_first)
                     .into_iter()
