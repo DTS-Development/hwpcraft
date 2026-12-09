@@ -878,7 +878,7 @@ fn pair_ids(live: &HwpDoc, fresh: &HwpDoc) -> BTreeMap<u64, u64> {
         {
             map.insert(f, l);
             let pre = inner_key(f, "");
-            for k in fresh.text.0.keys().filter(|k| k.starts_with(&pre)) {
+            for k in fresh.text.0.range(pre.clone()..).map(|(k, _)| k).take_while(|k| k.starts_with(&pre)) {
                 stories.push((k.clone(), inner_key(l, &k[pre.len()..])));
             }
             let pairs = |key: fn(u64) -> String| -> Vec<(u64, u64)> {
@@ -917,12 +917,17 @@ pub fn state_diff(from: &HwpDoc, to: &HwpDoc) -> Vec<HwpOp> {
     let keys: std::collections::BTreeSet<&String> =
         from.seqs.keys().chain(to.seqs.keys()).collect();
     for key in keys {
+        // 같은 목록은 건너뛴다(큰 표의 행 목록을 원소마다 훑지 않게).
+        if from.seqs.get(key).map(|s| &s.0) == to.seqs.get(key).map(|s| &s.0) {
+            continue;
+        }
         let mut cur: Vec<(u64, Value)> = from.seqs.get(key).map(|s| s.0.clone()).unwrap_or_default();
         let want: Vec<(u64, Value)> = to.seqs.get(key).map(|s| s.0.clone()).unwrap_or_default();
+        let wanted: std::collections::HashMap<u64, &Value> = want.iter().map(|(id, v)| (*id, v)).collect();
         let mut ops = Vec::new();
         // 없어진 것과 값이 바뀐 것을 뒤에서부터 지운다.
         for i in (0..cur.len()).rev() {
-            if !want.contains(&cur[i]) {
+            if wanted.get(&cur[i].0) != Some(&&cur[i].1) {
                 ops.push(SeqOp::Del { i, id: cur[i].0 });
                 cur.remove(i);
             }
@@ -953,6 +958,9 @@ pub fn state_diff(from: &HwpDoc, to: &HwpDoc) -> Vec<HwpOp> {
     let keys: std::collections::BTreeSet<&String> =
         from.text.0.keys().chain(to.text.0.keys()).collect();
     for key in keys {
+        if from.text.0.get(key) == to.text.0.get(key) {
+            continue;
+        }
         let (a, b) = (from.story(key), to.story(key));
         if a != b {
             out.push(text_op(key, a.diff(&b)));

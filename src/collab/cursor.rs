@@ -38,20 +38,28 @@ pub struct Pos {
     pub p: usize,
 }
 
+/// 상태의 스토리를 빌려 본다(캐럿이 움직일 때마다 구역 글 전체를 복제하지 않게). 없으면 빈 글.
+fn story<'a>(st: &'a HwpDoc, key: &str) -> std::borrow::Cow<'a, Delta> {
+    match st.text.0.get(key) {
+        Some(d) => std::borrow::Cow::Borrowed(d),
+        None => std::borrow::Cow::Owned(Delta::default()),
+    }
+}
+
 /// 편집기 위치를 스토리 위치로. 칸 경로가 한 겹이 아니면 그것을 품은 본문 개체 앞 자리.
 pub fn pos_of(st: &HwpDoc, core: &DocumentCore, at: &Place) -> Option<Pos> {
     let sid = *st.seq_ids(SECS).get(at.section_index)?;
     let body = body_key(sid);
     let in_cell = (at.parent_para_index, at.control_index, at.cell_index, at.cell_para_index);
     let (Some(pp), Some(ci), Some(cell), Some(cp)) = in_cell else {
-        let p = offset_in(&st.story(&body), at.paragraph_index, at.char_offset)?;
+        let p = offset_in(&story(st, &body), at.paragraph_index, at.char_offset)?;
         return Some(Pos { k: body, p });
     };
     let sec = core.document.sections.get(at.section_index)?;
     let i = obj_order(&sec.paragraphs)
         .iter()
         .position(|&x| x == (pp, ci))?;
-    let tid = *obj_ids(&st.story(&body)).get(i)?;
+    let tid = *obj_ids(&story(st, &body)).get(i)?;
     let Control::Table(t) = sec.paragraphs.get(pp)?.controls.get(ci)? else {
         return None;
     };
@@ -59,7 +67,7 @@ pub fn pos_of(st: &HwpDoc, core: &DocumentCore, at: &Place) -> Option<Pos> {
     let rid = *st.seq_ids(&rows_key(tid)).get(usize::from(c.row))?;
     let cid = *st.seq_ids(&cols_key(tid)).get(usize::from(c.col))?;
     let k = cell_key(rid, cid);
-    let p = offset_in(&st.story(&k), cp, at.char_offset)?;
+    let p = offset_in(&story(st, &k), cp, at.char_offset)?;
     Some(Pos { k, p })
 }
 
@@ -67,7 +75,7 @@ pub fn pos_of(st: &HwpDoc, core: &DocumentCore, at: &Place) -> Option<Pos> {
 pub fn place_of(st: &HwpDoc, core: &DocumentCore, pos: &Pos) -> Option<Place> {
     let secs = st.seq_ids(SECS);
     if let Some(si) = secs.iter().position(|&s| body_key(s) == pos.k) {
-        let (para, off) = place_in(&st.story(&pos.k), pos.p)?;
+        let (para, off) = place_in(&story(st, &pos.k), pos.p)?;
         return Some(Place {
             section_index: si,
             paragraph_index: para,
@@ -81,7 +89,7 @@ pub fn place_of(st: &HwpDoc, core: &DocumentCore, pos: &Pos) -> Option<Place> {
     let row = st.seq_ids(&rows_key(tid)).iter().position(|&x| x == r)?;
     let col = st.seq_ids(&cols_key(tid)).iter().position(|&x| x == c)?;
     for (si, sid) in secs.iter().enumerate() {
-        let Some(i) = obj_ids(&st.story(&body_key(*sid)))
+        let Some(i) = obj_ids(&story(st, &body_key(*sid)))
             .iter()
             .position(|&o| o == tid)
         else {
@@ -96,7 +104,7 @@ pub fn place_of(st: &HwpDoc, core: &DocumentCore, pos: &Pos) -> Option<Place> {
             .cells
             .iter()
             .position(|x| usize::from(x.row) == row && usize::from(x.col) == col)?;
-        let (cp, off) = place_in(&st.story(&pos.k), pos.p)?;
+        let (cp, off) = place_in(&story(st, &pos.k), pos.p)?;
         return Some(Place {
             section_index: si,
             paragraph_index: pp,

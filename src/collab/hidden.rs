@@ -271,7 +271,8 @@ impl Reach {
                     continue;
                 }
                 let pre = inner_key(id, "");
-                todo.extend(st.text.0.keys().filter(|k| k.starts_with(&pre)).cloned());
+                // 열쇠가 정렬돼 있으니 접두 구간만 돈다.
+                todo.extend(st.text.0.range(pre.clone()..).map(|(k, _)| k).take_while(|k| k.starts_with(&pre)).cloned());
                 if kind == "tbl" {
                     r.tables.insert(id);
                     let lay = Layout::of(st, id);
