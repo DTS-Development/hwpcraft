@@ -72,8 +72,9 @@ impl HwpSync {
         read_only: bool,
     ) -> Result<HwpSync, JsValue> {
         let floor = floor.map(rev_of).transpose()?;
-        let s = Session::start(&mut doc.core, rev_of(rev)?, floor, &meta_of(meta)?, read_only)
+        let mut s = Session::start(&mut doc.core, rev_of(rev)?, floor, &meta_of(meta)?, read_only)
             .map_err(|e| JsValue::from_str(&e))?;
+        warn_all(s.take_warns());
         Ok(HwpSync { s })
     }
 
@@ -134,10 +135,11 @@ impl HwpSync {
     /// 서버 저장본(확정된 문서, 미확정 편집 제외). 연 형식이 HWPX면 HWPX, 아니면 HWP.
     pub fn snapshot(&self, doc: &HwpDocument) -> Result<SyncSnapshot, JsValue> {
         let hwpx = doc.core.source_format == FileFormat::Hwpx;
-        let (bytes, meta, rev) = self
+        let (bytes, meta, rev, warns) = self
             .s
             .snapshot(&doc.core, hwpx)
             .map_err(|e| JsValue::from_str(&e))?;
+        warn_all(warns);
         Ok(SyncSnapshot {
             bytes: Some(bytes),
             meta: meta.to_string(),
@@ -177,6 +179,7 @@ impl HwpSync {
     }
 
     fn tick(&mut self, doc: &mut HwpDocument, now: f64, extra: Value) -> String {
+        warn_all(self.s.take_warns());
         self.s.pump(now);
         let changed = self.s.take_touched();
         if changed {
@@ -196,5 +199,15 @@ impl HwpSync {
             t.extend(x);
         }
         t.to_string()
+    }
+}
+
+/// 개발자 경고를 브라우저 콘솔에 남긴다(사용자 안내가 아니다).
+fn warn_all(warns: Vec<String>) {
+    for w in warns {
+        #[cfg(target_arch = "wasm32")]
+        web_sys::console::warn_1(&JsValue::from_str(&format!("[hwpcraft collab] {w}")));
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = w;
     }
 }

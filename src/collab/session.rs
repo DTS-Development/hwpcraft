@@ -19,6 +19,8 @@ use serde_json::{json, Value};
 
 use super::cursor::{shift, Pos};
 use super::engine::{apply_local, apply_remote, body_key, capture, capture_step, open_state, SECS};
+use super::formats::Keys;
+use super::hidden;
 use super::history::History;
 use super::object::{inner_key, inner_owner};
 use super::state::{text_op, Counter, HwpDoc, HwpOp, IdGen, KeyedSeq};
@@ -118,6 +120,8 @@ pub struct Session {
     outbox: Vec<Value>,
     /// 사용자에게 보일 안내.
     notices: Vec<String>,
+    /// 개발자 경고(콘솔): 저장본 숨은 자료를 싣지·얹지 못한 까닭 등.
+    warns: Vec<String>,
     /// resync를 청했다: 새 sync-state(reset)가 올 때까지 받지도 보내지도 않는다.
     resyncing: bool,
     /// 잡지 못한(id를 기다리는) 편집이 문서에 있다.
@@ -147,7 +151,7 @@ impl Session {
         meta: &Value,
         read_only: bool,
     ) -> Result<Self, String> {
-        let st = open_with(core, meta)?;
+        let (st, warns) = open_with(core, meta)?;
         let mut sc = SyncClient::new(rev, 0);
         if let Some(f) = floor {
             sc.welcome_floor(f);
@@ -161,6 +165,7 @@ impl Session {
             read_only,
             outbox: Vec::new(),
             notices: Vec::new(),
+            warns,
             resyncing: false,
             waiting: false,
             held: VecDeque::new(),
@@ -197,6 +202,10 @@ impl Session {
         std::mem::take(&mut self.notices)
     }
 
+    pub fn take_warns(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.warns)
+    }
+
     /// 지난번 뒤로 세션이 문서를 고쳤는지(그러면 다시 조판한다).
     pub fn take_touched(&mut self) -> bool {
         std::mem::take(&mut self.touched)
@@ -222,7 +231,8 @@ impl Session {
         if let Some(f) = floor {
             self.sc.welcome_floor(f);
         }
-        let mut st = open_with(core, meta)?;
+        let (mut st, warns) = open_with(core, meta)?;
+        self.warns.extend(warns);
         let has_table = meta.get("ids").is_some_and(Value::is_array);
         let theirs = state_diff(&self.confirmed, &st);
         let (mine, _) = transform_seq(&pending, &theirs, false);
@@ -419,9 +429,9 @@ impl Session {
         Some((at - now).max(0.0))
     }
 
-    /// 서버가 확정한 문서의 바이트(열 때 형식, `hwpx`면 HWPX)와 저장본 meta(`ids`), 그 rev.
-    /// 미확정 편집은 바이트에 들어가지 않는다.
-    pub fn snapshot(&self, core: &DocumentCore, hwpx: bool) -> Result<(Vec<u8>, Value, u64), String> {
+    /// 서버가 확정한 문서의 바이트(열 때 형식, `hwpx`면 HWPX)와 저장본 meta(`ids`, 숨은 자료 `hidden`), 그 rev,
+    /// 개발자 경고. 미확정 편집은 바이트에 들어가지 않는다. 숨은 자료를 다 싣지 못해도 저장은 보이는 문서로 한다.
+    pub fn snapshot(&self, core: &DocumentCore, hwpx: bool) -> Result<(Vec<u8>, Value, u64, Vec<String>), String> {
         let export = |c: &DocumentCore| {
             if hwpx {
                 c.export_hwpx_native()
@@ -433,6 +443,14 @@ impl Session {
         let reopen = |b: &[u8]| DocumentCore::from_bytes(b).map_err(|e| format!("다시 열기: {e}"));
         let mut bytes = export(core)?;
         let mut snap = reopen(&bytes)?;
+        if self.waiting {
+            // id를 기다리는(아직 잡지 못한) 편집은 문서에만 있다: 사본에서 먼저 걷어 내 상태와 맞춘다.
+            let mut st = self.st.clone();
+            let (_, inv) = capture_step(&mut st, &mut snap, &mut Counter(SCRATCH_IDS))?;
+            apply_local(&mut st, &mut snap, &inv)?;
+            bytes = export(&snap)?;
+            snap = reopen(&bytes)?;
+        }
         if self.st != self.confirmed {
             // 확정 상태로: 미확정 편집을 확정 상태에서 차례로 적용하며 만든 되돌림을 문서 사본에 반영한다.
             let mut probe = self.confirmed.clone();
@@ -446,12 +464,17 @@ impl Session {
             bytes = export(&snap)?;
             snap = reopen(&bytes)?;
         }
-        let (ids, hidden) = id_table(&self.confirmed, &mut snap)?;
+        let (ids, carried, mut warns) = id_table(&self.confirmed, &mut snap)?;
         let mut meta = json!({ "ids": ids });
-        if !hidden.is_empty() {
-            meta["hidden"] = wire_out(&hidden);
+        if !hidden::attach(&mut meta, &carried, hidden::META_LIMIT) {
+            warns.push(format!(
+                "저장본 meta가 {}바이트를 넘어 숨은 자료(op {}개, 그림 {}개)를 싣지 않았다",
+                hidden::META_LIMIT,
+                carried.ops.len(),
+                carried.bins.len()
+            ));
         }
-        Ok((bytes, meta, self.sc.rev()))
+        Ok((bytes, meta, self.sc.rev(), warns))
     }
 
     // ───────────────────────────── 안쪽 ─────────────────────────────
@@ -668,7 +691,7 @@ impl Session {
 /// (캡션을 없앤 표·이름을 지운 칸 값이 지우기로 바뀌어 받는 쪽에 옛 값이 남는다) 이 표시로 바꿔 보낸다.
 const WIRE_NULL: &str = "$null";
 
-fn wire_out(ops: &[HwpOp]) -> Value {
+pub(crate) fn wire_out(ops: &[HwpOp]) -> Value {
     Value::Array(
         ops.iter()
             .map(|op| match op {
@@ -681,7 +704,7 @@ fn wire_out(ops: &[HwpOp]) -> Value {
     )
 }
 
-fn wire_in(v: Value) -> Option<Vec<HwpOp>> {
+pub(crate) fn wire_in(v: Value) -> Option<Vec<HwpOp>> {
     let mut ops = serde_json::from_value::<Vec<HwpOp>>(v).ok()?;
     for op in &mut ops {
         if let HwpOp::Reg(RegOp { value: Some(v), .. }) = op {
@@ -697,17 +720,23 @@ fn op_bytes(op: &HwpOp) -> usize {
     serde_json::to_vec(op).map(|v| v.len()).unwrap_or(usize::MAX)
 }
 
-/// meta의 id 표(있으면)로 처음 상태를 만든다.
-fn open_with(core: &mut DocumentCore, meta: &Value) -> Result<HwpDoc, String> {
+/// meta의 id 표(있으면)로 처음 상태를 만들고 숨은 자료(있으면)를 얹는다. 숨은 자료가 맞지 않으면 얹지 않고
+/// 경고만 남긴다(옛 meta·meta 없음과 같게 연다).
+fn open_with(core: &mut DocumentCore, meta: &Value) -> Result<(HwpDoc, Vec<String>), String> {
     let mut st = open_ids(core, meta)?;
-    // 저장본에 담기지 않는 숨은 자료(아래 [`id_table`]): 문서에 닿지 않으니 상태에만 얹는다.
+    let mut warns = Vec::new();
     if let Some(h) = meta.get("hidden") {
-        let ops = wire_in(h.clone()).ok_or("meta.hidden을 읽지 못했다")?;
-        for op in &ops {
-            st.apply(op).map_err(|e| format!("meta.hidden: {e}"))?;
+        let keys = Keys::new(&core.document);
+        match hidden::overlay(&mut st, &keys, h) {
+            Ok(l) if l.missing_bins > 0 => warns.push(format!(
+                "{} {}개는 얹지 못했다(되돌리기로 그 그림을 살리지 못한다)",
+                hidden::LOST_BINS, l.missing_bins
+            )),
+            Ok(_) => {}
+            Err(e) => warns.push(format!("저장본 숨은 자료를 쓰지 않았다: {e}")),
         }
     }
-    Ok(st)
+    Ok((st, warns))
 }
 
 fn open_ids(core: &mut DocumentCore, meta: &Value) -> Result<HwpDoc, String> {
@@ -731,116 +760,48 @@ pub fn max_id(st: &HwpDoc) -> u64 {
 }
 
 /// 저장본 meta의 id 표: `snap`(확정 상태로 만든 문서)을 처음 열 때 문서 순서로 뽑는 id마다 방의 id.
-/// 그 표로 다시 열면 `live`와 같은 상태가 되는지 확인한다. 저장본에 담기지 않는 숨은 자료(덮인 칸·지운
-/// 행과 개체가 남긴 값, 쓰지 않는 그림 자료: 되돌리기·칸 나누기로 다시 드러날 수 있다)는 op로 함께 준다.
-/// 문서에 닿는 자료가 다르면 저장·다시 열기의 잘못이라 실패한다.
-pub fn id_table(live: &HwpDoc, snap: &mut DocumentCore) -> Result<(Vec<u64>, Vec<HwpOp>), String> {
+/// 저장본에 담기지 않는 숨은 자료(덮인 칸·지운 행과 개체가 남긴 값, 쓰지 않는 그림 자료: 되돌리기·칸 나누기로
+/// 다시 드러날 수 있다)는 [`hidden::collect`]가 고른다. 그래도 확정 상태와 다른 것은 경고로 돌려준다(저장은
+/// 보이는 문서로 한다 — 사용자의 파일 저장이 먼저다).
+#[allow(clippy::type_complexity)]
+pub fn id_table(live: &HwpDoc, snap: &mut DocumentCore) -> Result<(Vec<u64>, hidden::Carried, Vec<String>), String> {
     let fresh = open_state(snap, &mut Counter(0))?;
     let map = pair_ids(live, &fresh);
     let n = max_id(&fresh);
     let table: Vec<u64> = (1..=n)
         .map(|k| map.get(&k).copied().unwrap_or(SCRATCH_IDS + k))
         .collect();
-    let mut again = open_state(snap, &mut TableIds(table.iter()))?;
-    let reach = Reach::of(live);
-    let hidden: Vec<HwpOp> = state_diff(&again, live)
-        .into_iter()
-        .filter(|op| !op_key(op).starts_with(super::formats::K_PREFIX))
-        .collect();
-    // 문서에 닿는 자료는 저장본과 같아야 한다. 다만 다시 재는 표 값, 행·열 목록의 기본 크기 값(id는 같고
-    // 넣을 때 적은 값만 다름), 행이나 열이 다 지워져 자리 칸 하나로 보이는 표의 남은 목록은 상태 값을 함께 싣는다.
-    let same_ids = |k: &str| {
-        let Some(t) = k.strip_prefix("rows:").or_else(|| k.strip_prefix("cols:")) else {
-            return false;
-        };
-        let empty = |pre: &str| live.seq_ids(&format!("{pre}{t}")).is_empty();
-        again.seq_ids(k) == live.seq_ids(k) || empty("rows:") || empty("cols:")
-    };
-    if let Some(op) = hidden.iter().find(|op| {
-        let k = op_key(op);
-        reach.live(k) && !settle_key(k) && !same_ids(k)
-    }) {
-        return Err(format!("저장본을 id 표로 다시 열어도 확정 상태와 같지 않다({})", op_key(op)));
+    let again = open_state(snap, &mut TableIds(table.iter()))?;
+    let keys = Keys::new(&snap.document);
+    let carried = hidden::collect(&again, live, &keys);
+    let mut warns = Vec::new();
+    if !carried.skipped.is_empty() {
+        let head: Vec<&str> = carried.skipped.iter().take(5).map(String::as_str).collect();
+        warns.push(format!(
+            "저장본이 확정 상태와 다른 열쇠 {}개는 싣지 못했다(보이는 문서로 저장): {}",
+            carried.skipped.len(),
+            head.join(", ")
+        ));
     }
-    for op in &hidden {
-        again.apply(op).map_err(|e| e.to_string())?;
+    if !carried.lost_bins.is_empty() {
+        warns.push(format!(
+            "{} {}개는 싣지 못했다(되돌리기로 그 그림을 살리지 못한다)",
+            hidden::LOST_BINS,
+            carried.lost_bins.len()
+        ));
     }
-    if !same_but_formats(&again, live) {
-        return Err("저장본과 숨은 자료로 확정 상태를 만들지 못했다".into());
+    // 실은 것을 받는 쪽처럼 얹어 확정 상태가 되는지 본다(그림 자료는 저장본에서 만든다).
+    let mut m = json!({});
+    hidden::attach(&mut m, &carried, usize::MAX);
+    let mut probe = again;
+    match m.get("hidden").map(|h| hidden::overlay(&mut probe, &keys, h)) {
+        Some(Err(e)) => warns.push(format!("숨은 자료를 다시 얹지 못한다: {e}")),
+        _ if carried.skipped.is_empty() && carried.lost_bins.is_empty() && !same_but_formats(&probe, live) => {
+            warns.push("저장본과 숨은 자료로 확정 상태를 만들지 못했다".into())
+        }
+        _ => {}
     }
-    Ok((table, hidden))
-}
-
-/// 저장할 때 다시 재는 표 값(넘친 높이·칸 크기·span). 확정 상태가 아직 그 맞춤을 받기 전이면 저장본과 다를 수
-/// 있다: 상태 값을 숨은 자료로 실어 보내면 연 쪽도 다른 쪽과 같은 맞춤을 낸다.
-fn settle_key(key: &str) -> bool {
-    (key.starts_with("t:") && key.ends_with(":obj"))
-        || (key.starts_with("c:") && [":w", ":h", ":span", ":extra"].iter().any(|s| key.ends_with(s)))
-}
-
-fn op_key(op: &HwpOp) -> &str {
-    match op {
-        HwpOp::Text(t) => &t.key,
-        HwpOp::Reg(r) => &r.key,
-        HwpOp::Seq(s) => &s.key,
-    }
-}
-
-/// 구역 본문에서 닿는 개체·표·칸. 문서에 보이는 자료와 숨은 자료를 가른다.
-struct Reach {
-    objs: std::collections::BTreeSet<u64>,
-    tables: std::collections::BTreeSet<u64>,
-    cells: std::collections::BTreeSet<String>,
-}
-
-impl Reach {
-    fn of(st: &HwpDoc) -> Reach {
-        let mut r = Reach { objs: Default::default(), tables: Default::default(), cells: Default::default() };
-        let mut todo: Vec<String> = st.seq_ids(SECS).into_iter().map(body_key).collect();
-        while let Some(key) = todo.pop() {
-            for (id, kind) in obj_kinds(&st.story(&key)) {
-                if !r.objs.insert(id) {
-                    continue;
-                }
-                let pre = inner_key(id, "");
-                todo.extend(st.text.0.keys().filter(|k| k.starts_with(&pre)).cloned());
-                if kind == "tbl" {
-                    r.tables.insert(id);
-                    let lay = Layout::of(st, id);
-                    for &(y, x, _, _) in &lay.anchors {
-                        let k = cell_key(lay.rows[y], lay.cols[x]);
-                        todo.push(k.clone());
-                        r.cells.insert(k);
-                    }
-                }
-            }
-        }
-        r
-    }
-
-    /// 열쇠가 문서에 닿는가. 그림 자료(`bin:`, 내용이 이름)는 숨은 자료로 본다. 모르는 꼴은 닿는다고 본다.
-    fn live(&self, key: &str) -> bool {
-        let num = |s: &str| s.split(':').next().and_then(|n| n.parse::<u64>().ok());
-        if key.starts_with("bin:") {
-            return false;
-        }
-        if let Some(rest) = key.strip_prefix("o:") {
-            return num(rest).is_none_or(|id| self.objs.contains(&id));
-        }
-        if key.starts_with("x:") {
-            return inner_owner(key).is_none_or(|id| self.objs.contains(&id));
-        }
-        for pre in ["t:", "rows:", "cols:"] {
-            if let Some(rest) = key.strip_prefix(pre) {
-                return num(rest).is_none_or(|id| self.tables.contains(&id));
-            }
-        }
-        if let Some(rest) = key.strip_prefix("c:") {
-            let cell = rest.split(':').next().unwrap_or_default();
-            return self.cells.contains(&format!("c:{cell}"));
-        }
-        true
-    }
+    Ok((table, carried, warns))
 }
 
 /// 서식 내용(`k:`)은 문서가 쓰지 않는 것도 남아 있을 수 있어 빼고 비교한다(내용이 이름이라 무해하다).

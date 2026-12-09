@@ -12,7 +12,7 @@ import type { CanvasKitDocumentPreflight, DocumentInfo, PageInfo } from '@/core/
 import { EventBus } from '@/core/event-bus';
 import { assertRemoteDocumentBytes } from '@/core/document-signature';
 import { CanvasView } from '@/view/canvas-view';
-import { InputHandler } from '@/engine/input-handler';
+import { InputHandler, COLLAB_REMOTE } from '@/engine/input-handler';
 import { Toolbar } from '@/ui/toolbar';
 import { initIconToolbarScroller } from '@/ui/icon-toolbar-scroller';
 import { initStyleToolbarOverflow } from '@/ui/style-toolbar-overflow';
@@ -1323,11 +1323,13 @@ function setupEventListeners(): void {
 
   eventBus.on('document-mutated', (reason) => {
     if (isViewReadOnly()) return; // 읽기 전용 문서는 변경 표시가 생기지 않는다
+    if (reason === COLLAB_REMOTE) return; // 동시 편집에서 받은 변경은 dirty가 아니다
     documentState.markDirty(typeof reason === 'string' ? reason : 'document-mutated');
   });
 
   eventBus.on('document-changed', (reason) => {
     if (isViewReadOnly()) return;
+    if (reason === COLLAB_REMOTE) return;
     documentState.markDirty(typeof reason === 'string' ? reason : 'document-changed');
   });
 

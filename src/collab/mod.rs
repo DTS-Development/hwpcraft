@@ -9,6 +9,7 @@
 pub mod cursor;
 pub mod engine;
 pub mod formats;
+pub mod hidden;
 pub mod history;
 pub mod object;
 pub mod table;

@@ -67,6 +67,9 @@ import { ImeNavigationGuard } from './ime-navigation-guard';
 import { isViewReadOnly, isReadOnlyKeyBlocked } from '@/ppm/view-state';
 import { RemoteCursorRenderer } from './remote-cursor-renderer';
 
+/** PPM 동시 편집: 받은 변경을 그릴 때 document-mutated·document-changed에 싣는 이유(dirty로 치지 않는다). */
+export const COLLAB_REMOTE = 'collab-remote';
+
 /** PPM 동시 편집의 되돌리기(세션). `active`가 거짓이면 편집기 기록을 쓴다. */
 export interface CollabUndo { active(): boolean; undo(redo: boolean): boolean; canUndo(): boolean; canRedo(): boolean }
 
@@ -3575,7 +3578,7 @@ export class InputHandler {
   }
 
   /** 편집 후 처리: 재렌더링 + 캐럿 갱신 */
-  private afterEdit(flushDeferredPagination = true): void {
+  private afterEdit(flushDeferredPagination = true, reason = 'input-handler-edit'): void {
     this.pendingFocusedPagePatch = null;
     if (flushDeferredPagination) {
       this.flushDeferredPaginationIfNeeded('before-full-edit', false);
@@ -3592,8 +3595,8 @@ export class InputHandler {
     // resolveTableResizeHit → startResizeDrag 가 옛 번호의 cellIdx 로 엉뚱한 행을 리사이즈한다.
     // undo/redo 경로가 이미 같은 이유로 이 루틴을 부른다.
     this.clearTableResizeRuntimeCache();
-    this.eventBus.emit('document-mutated', 'input-handler-edit');
-    this.eventBus.emit('document-changed');
+    this.eventBus.emit('document-mutated', reason);
+    this.eventBus.emit('document-changed', reason === COLLAB_REMOTE ? reason : undefined);
     this.updateCaret();
   }
 
@@ -5740,7 +5743,8 @@ export class InputHandler {
     const sel = this.collabSelection;
     this.collabSelection = null;
     if (sel) this.applySelection(sel.anchor, sel.head);
-    this.afterEdit();
+    // 받은 변경은 저장할 변경(dirty)이 아니다(word와 같다): 이유를 달아 dirty 표시가 거르게 한다.
+    this.afterEdit(true, COLLAB_REMOTE);
   }
 
   /** 다른 사람 커서를 그린다. 자리를 찾지 못한 커서는 뺀다. */
