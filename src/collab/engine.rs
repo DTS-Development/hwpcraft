@@ -37,6 +37,31 @@ pub fn body_key(sec_id: u64) -> String {
 
 /// 문서의 처음 상태. 구역·개체 id는 `ids`에서 문서 순서로 받는다(같은 문서·같은 `ids`면 어느 쪽이 열어도 같다).
 /// 열기 전에 문서를 저장본 모습으로 맞춘다(칸 폭 복구·넘친 표 높이, 다시 열 때와 같은 계산).
+/// 서식표 항목 중 상태에 없는 것의 `k:` set을 `out`에 쌓는다(쓰이지 않는 것까지). 열 때와 잡을 때 모두 부른다:
+/// 잡을 때 빠뜨리면 저장본 서식표에만 있는 항목이 늦게 온 사람의 상태에만 생기고, 그 사람이 그 서식을 쓸 때
+/// `k:`를 보내지 않아 남이 resync한다.
+fn info_sets(st: &HwpDoc, info: &crate::model::document::DocInfo, keys: &Keys, out: &mut Vec<(String, Value)>) -> Result<(), String> {
+    let mut tables = vec![Tbl::Border, Tbl::Tab, Tbl::Char, Tbl::Numbering, Tbl::Bullet, Tbl::Para];
+    tables.extend((0..info.font_faces.len()).map(Tbl::Font));
+    for t in tables {
+        let n = match t {
+            Tbl::Font(s) => info.font_faces[s].len(),
+            Tbl::Border => info.border_fills.len(),
+            Tbl::Tab => info.tab_defs.len(),
+            Tbl::Char => info.char_shapes.len(),
+            Tbl::Numbering => info.numberings.len(),
+            Tbl::Bullet => info.bullets.len(),
+            Tbl::Para => info.para_shapes.len(),
+        };
+        for i in 0..n {
+            if let Some(k) = keys.key(t, i) {
+                ensure_key(&st.reg, keys, &k, out)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn open_state(core: &mut DocumentCore, ids: &mut dyn IdGen) -> Result<HwpDoc, String> {
     core.settle_stored_cell_frame_widths();
     core.settle_grown_table_heights();
@@ -70,33 +95,8 @@ pub fn open_state(core: &mut DocumentCore, ids: &mut dyn IdGen) -> Result<HwpDoc
     }
     // 서식표 항목은 쓰이지 않는 것까지 모두 싣는다: 나중에 들어온 사람도 같은 파일에서 같은 열쇠를
     // 얻고, 옛 모양을 되살리는 op(되돌리기)도 받는 쪽에서 풀 수 있다.
-    let info = &core.document.doc_info;
-    let mut tables = vec![
-        Tbl::Border,
-        Tbl::Tab,
-        Tbl::Char,
-        Tbl::Numbering,
-        Tbl::Bullet,
-        Tbl::Para,
-    ];
-    tables.extend((0..info.font_faces.len()).map(Tbl::Font));
     let mut sets = Vec::new();
-    for t in tables {
-        let n = match t {
-            Tbl::Font(s) => info.font_faces[s].len(),
-            Tbl::Border => info.border_fills.len(),
-            Tbl::Tab => info.tab_defs.len(),
-            Tbl::Char => info.char_shapes.len(),
-            Tbl::Numbering => info.numberings.len(),
-            Tbl::Bullet => info.bullets.len(),
-            Tbl::Para => info.para_shapes.len(),
-        };
-        for i in 0..n {
-            if let Some(k) = keys.key(t, i) {
-                ensure_key(&st.reg, &keys, &k, &mut sets)?;
-            }
-        }
-    }
+    info_sets(&st, &core.document.doc_info, &keys, &mut sets)?;
     style_sets(&st, &keys, &mut sets)?;
     for (sec, sid) in core.document.sections.iter().zip(st.seq_ids(SECS)) {
         section_sets(&st, sec, sid, &keys, &mut sets)?;
@@ -295,6 +295,7 @@ pub fn capture_step(
     let keys = Keys::new(&core.document);
     // 서식 열쇠·스타일 set은 그것을 쓰는 글 op보다 앞에 낸다(받는 쪽이 글을 맞출 때 값이 있어야 한다).
     let mut sets = Vec::new();
+    info_sets(st, &core.document.doc_info, &keys, &mut sets)?;
     style_sets(st, &keys, &mut sets)?;
     // 표 속(행·열 목록, 칸 글·속성)은 그 표를 넣는 글 op보다 앞에 낸다.
     let mut inner = Vec::new();

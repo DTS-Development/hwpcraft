@@ -24,7 +24,8 @@ use super::object::{bin_reg, bin_value, inner_key, inner_owner};
 use super::session::{state_diff, wire_in, wire_out};
 use super::state::{HwpDoc, HwpOp};
 use super::story::obj_kinds;
-use super::table::{cell_key, Layout};
+use super::table::{cell_key, cell_prop, Layout};
+use crate::model::table::Cell;
 
 /// 저장본 meta 한도(호스트의 collab-meta 한도와 같다).
 pub const META_LIMIT: usize = 2 * 1024 * 1024;
@@ -74,6 +75,8 @@ pub fn collect(again: &HwpDoc, live: &HwpDoc, keys: &Keys) -> Carried {
             continue;
         }
         if carry(k, again, live, &reach) {
+            c.ops.push(op);
+        } else if default_cell_prop(k, again, live, keys) {
             c.ops.push(op);
         } else {
             skipped.insert(k.to_string());
@@ -153,7 +156,7 @@ pub fn overlay(st: &mut HwpDoc, keys: &Keys, hidden: &Value) -> Result<Laid, Str
         let k = op_key(op);
         match k.strip_prefix(K_PREFIX) {
             Some(_) => !st.reg.0.contains_key(k),
-            None => carry(k, st, &next, &reach),
+            None => carry(k, st, &next, &reach) || default_cell_prop(k, st, &next, keys),
         }
     };
     if let Some(op) = ops.iter().find(|op| !kept(op)) {
@@ -197,6 +200,17 @@ fn carry(k: &str, before: &HwpDoc, after: &HwpDoc, reach: &Reach) -> bool {
     };
     let empty = |pre: &str| after.seq_ids(&format!("{pre}{t}")).is_empty();
     before.seq_ids(k) == after.seq_ids(k) || empty("rows:") || empty("cols:")
+}
+
+/// 확정 상태에 없는(기본값으로 보는) 칸 속성을 저장본이 기본값 그대로 적은 경우. 동시 행·열 넣기가 만난 칸은
+/// 속성 열쇠 없이 기본값으로 그려지는데, 저장본을 다시 열면 같은 값이 열쇠로 생긴다. 지우기를 실어 보내야 늦게
+/// 온 사람의 상태가 남과 같아진다(보이는 문서는 같다).
+fn default_cell_prop(k: &str, again: &HwpDoc, live: &HwpDoc, keys: &Keys) -> bool {
+    let Some((_, name)) = k.strip_prefix("c:").and_then(|r| r.split_once(':')) else {
+        return false;
+    };
+    !live.reg.0.contains_key(k)
+        && again.reg.0.get(k) == Some(&cell_prop(&Cell::default(), name, keys))
 }
 
 /// 저장할 때 다시 재는 표 값(넘친 높이·칸 크기·span). 확정 상태가 아직 그 맞춤을 받기 전이면 저장본과 다를 수

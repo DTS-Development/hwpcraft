@@ -1085,6 +1085,64 @@ fn a_late_joiner_with_hidden_state_follows_merge_split_and_row_undo() {
     assert!(cell_texts(&peers[2].core).concat().contains("칸4"), "{:?}", cell_texts(&peers[2].core));
 }
 
+/// 동시 행·열 넣기가 만난 칸은 속성 열쇠 없이 기본값으로 그려진다. 저장본을 다시 열면 같은 값이 열쇠로 생기니,
+/// 저장본은 그 열쇠를 지우는 op를 실어 늦게 온 사람의 상태를 남과 똑같이 맞춘다(경고 없이).
+#[test]
+fn a_late_joiner_matches_a_cell_made_by_concurrent_row_and_column_inserts() {
+    let (mut w, mut peers) = group(2, crate::collab::table::tests::table_doc);
+    let (pi, ci, nr, nc) = table_of(&peers[0].core);
+    act(&mut w, 0, &mut peers[0], |d| {
+        d.insert_table_row_native(0, pi, ci, 0, true).unwrap();
+    });
+    act(&mut w, 1, &mut peers[1], |d| {
+        d.insert_table_column_native(0, pi, ci, 0, true).unwrap();
+    });
+    sync(&mut w, &mut peers, 2);
+    assert_eq!(table_of(&peers[0].core).2..=table_of(&peers[0].core).3, nr + 1..=nc + 1);
+    let (bytes, meta, rev, warns) = peers[0].s.snapshot(&peers[0].core, false).unwrap();
+    assert!(warns.is_empty(), "{warns:?}");
+    let meta = wire(&meta);
+    let mut core = DocumentCore::from_bytes(&bytes).unwrap();
+    let s = Session::start(&mut core, rev, Some(0), &meta, false).unwrap();
+    assert!(
+        s.st.canon() == peers[0].s.confirmed.canon(),
+        "연 상태 = 확정 상태: {:?}",
+        state_diff(&s.st, &peers[0].s.confirmed)
+    );
+    let mut late = Peer { core, s };
+    let left = capture(&mut late.s.st.clone(), &mut late.core, &mut Counter(SCRATCH_IDS)).unwrap();
+    assert!(left.is_empty(), "연 문서 = 연 상태 {left:?}");
+    peers.push(late);
+    w.seen.push(0);
+    sync(&mut w, &mut peers, 2);
+}
+
+/// 한 번의 잡기 안에서 새 글자 모양을 만들고 그 글을 지우면 모양은 서식표에만 남는다. 잡기가 그 `k:`도 보내야
+/// 저장본으로 늦게 들어온 사람(서식표 항목을 모두 싣는다)의 상태가 남과 같다.
+#[test]
+fn an_unused_new_format_still_reaches_everyone() {
+    let (mut w, mut peers) = group(2, doc);
+    act(&mut w, 0, &mut peers[0], |d| {
+        d.insert_text_native(0, 0, 0, "새글").unwrap();
+        d.apply_char_format_native(0, 0, 0, 2, r#"{"bold":true,"italic":true}"#).unwrap();
+        d.delete_text_native(0, 0, 0, 2).unwrap();
+    });
+    sync(&mut w, &mut peers, 2);
+    let (bytes, meta, rev, warns) = peers[0].s.snapshot(&peers[0].core, false).unwrap();
+    assert!(warns.is_empty(), "{warns:?}");
+    let meta = wire(&meta);
+    let mut core = DocumentCore::from_bytes(&bytes).unwrap();
+    let s = Session::start(&mut core, rev, Some(0), &meta, false).unwrap();
+    assert!(
+        s.st.canon() == peers[1].s.st.canon(),
+        "늦게 온 사람 = 받기만 한 사람: {:?}",
+        state_diff(&peers[1].s.st, &s.st)
+    );
+    peers.push(Peer { core, s });
+    w.seen.push(0);
+    sync(&mut w, &mut peers, 2);
+}
+
 // ───── 저장본 숨은 자료(meta hidden) ─────
 
 /// 합친 칸·지운 행이 남긴 숨은 자료가 있는 저장본과, 그 meta에서 hidden만 뺀 meta로 연 상태.
