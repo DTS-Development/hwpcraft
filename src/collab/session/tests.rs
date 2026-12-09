@@ -327,7 +327,7 @@ fn a_snapshot_holds_the_confirmed_state_and_a_late_joiner_follows() {
     assert!(warns.is_empty(), "{warns:?}");
     assert_eq!(rev, a.s.rev());
     let mut c = peer(DocumentCore::from_bytes(&bytes).unwrap(), rev, &meta, false);
-    assert!(same_but_formats(&c.s.st, &a.s.confirmed), "저장본으로 연 상태 = 확정 상태");
+    assert!(covers(&c.s.st, &a.s.confirmed), "저장본으로 연 상태 = 확정 상태");
     assert!(!texts(&c.core)[0].contains("미확정"));
     hub.seen[2] = rev as usize;
     lease(&mut c, 30_000);
@@ -512,6 +512,8 @@ use craft_collab_ot::sim::Rng;
 struct Wire {
     log: Vec<(u64, usize, Value)>,
     seen: Vec<usize>,
+    /// 알린 floor(모두가 적용한 rev, 내려가지 않는다 — doc-sync advertiseFloor).
+    floor: u64,
     next_id: u64,
     /// rev마다 처음 본 확정 상태(모든 쪽이 같아야 한다).
     at: std::collections::HashMap<u64, HwpDoc>,
@@ -520,6 +522,31 @@ struct Wire {
 /// 호스트가 주고받는 꼴 그대로: 문자열로 바꿨다 다시 읽는다.
 fn wire(m: &Value) -> Value {
     serde_json::from_str(&m.to_string()).unwrap()
+}
+
+/// doc-sync `opsClosure`와 같다: rev `from` 뒤 변경을 변환하는 데 필요한 앞쪽 변경까지 닫히는 가장 작은 시작 rev.
+/// `log[i]`는 rev `i + 1`이고 그 baseRev를 든다.
+fn ops_closure(log: &[(u64, usize, Value)], from: u64) -> u64 {
+    let mut s = from;
+    for (i, (base, ..)) in log.iter().enumerate().rev() {
+        if i as u64 + 1 <= s {
+            break;
+        }
+        s = s.min(*base);
+    }
+    s
+}
+
+/// 저장본으로 연 상태 `opened`가 확정 상태 `confirmed`를 다 갖는다: 서식 내용(`k:`)을 뺀 나머지는 같고, 확정 상태의
+/// `k:`는 모두 같은 값으로 있다(저장본 서식표에만 있는 쓰지 않는 서식은 더 있어도 된다).
+fn covers(opened: &HwpDoc, confirmed: &HwpDoc) -> bool {
+    same_but_formats(opened, confirmed)
+        && confirmed
+            .reg
+            .0
+            .iter()
+            .filter(|(k, _)| k.starts_with(crate::collab::formats::K_PREFIX))
+            .all(|(k, v)| opened.reg.0.get(k) == Some(v))
 }
 
 /// 목록마다 원소 id가 한 번씩만 있다.
@@ -586,12 +613,17 @@ impl Wire {
             })
             .collect();
         self.seen[c] = to;
-        let m = json!({ "type": "hwpcraft:collab-apply", "changes": changes });
+        // 가장 늦은 쪽이 아직 받을 변경의 변환 재료까지 남긴다(그 아래만 버려도 된다).
+        let slowest = self.seen.iter().copied().min().unwrap_or(0) as u64;
+        self.floor = self.floor.max(ops_closure(&self.log, slowest));
+        let m = json!({ "type": "hwpcraft:collab-apply", "changes": changes, "floor": self.floor });
         p.s.message(&mut p.core, &wire(&m), 0.0);
         if !p.s.resyncing() {
             assert!(unique_ids(&p.s.confirmed), "{c}번 확정 상태에 같은 id가 두 번 있다(rev {})", p.s.rev());
             let want = self.at.entry(p.s.rev()).or_insert_with(|| p.s.confirmed.clone());
-            assert!(same_but_formats(want, &p.s.confirmed), "{c}번 확정 상태가 rev {}에서 갈렸다: {:?}", p.s.rev(), state_diff(want, &p.s.confirmed));
+            // 저장본으로 늦게 연 쪽은 저장본 서식표에만 있는 쓰지 않는 서식(`k:`)을 더 가질 수 있다.
+            let same = want.canon() == p.s.confirmed.canon() || covers(&p.s.confirmed, want) || covers(want, &p.s.confirmed);
+            assert!(same, "{c}번 확정 상태가 rev {}에서 갈렸다: {:?} / {:?}", p.s.rev(), state_diff(want, &p.s.confirmed), state_diff(&p.s.confirmed, want));
         }
     }
 
@@ -613,8 +645,14 @@ impl Wire {
             }
         }
         let first = peers[0].s.st.canon();
+        let st0 = peers[0].s.st.clone();
         for (c, p) in peers.iter_mut().enumerate() {
-            assert_eq!(p.s.st.canon(), first, "seed {seed}: {c}번 상태가 모이지 않았다");
+            assert!(
+                p.s.st.canon() == first,
+                "seed {seed}: {c}번 상태가 모이지 않았다(첫 사람 → 이 사람 {:?} / 거꾸로 {:?})",
+                state_diff(&st0, &p.s.st),
+                state_diff(&p.s.st, &st0)
+            );
             let d = state_diff(&p.s.confirmed, &p.s.st);
             assert!(d.is_empty(), "seed {seed}: 확정 상태가 문서 상태와 다르다 {d:?}");
             // 문서가 상태와 같고, 저장해 다시 열어도 같다.
@@ -636,7 +674,8 @@ impl Wire {
                 p.core.rebuild_derived_state();
                 assert!(drawn == pages(&p.core), "seed {seed}: {c}번 바뀐 곳만 짠 화면이 전체를 다시 짠 화면과 다르다");
             }
-            let bytes = p.core.export_hwp_native().unwrap();
+            let hwpx = p.core.source_format == crate::parser::FileFormat::Hwpx;
+            let bytes = if hwpx { p.core.export_hwpx_native() } else { p.core.export_hwp_native() }.unwrap();
             let mut re = DocumentCore::from_bytes(&bytes).unwrap();
             let ops = capture(&mut p.s.st.clone(), &mut re, &mut Counter(SCRATCH_IDS)).unwrap();
             assert!(
@@ -671,11 +710,12 @@ fn session_fuzz(
             ro[n - 1] = true;
             peers[n - 1] = peer(base(), 0, &Value::Null, true);
         }
-        let mut w = Wire { log: Vec::new(), seen: vec![0; n], next_id: 1_000_000, at: Default::default() };
+        let mut w = Wire { log: Vec::new(), seen: vec![0; n], floor: 0, next_id: 1_000_000, at: Default::default() };
         let mut last_edit = vec![false; n];
         for step in 0..steps {
             let c = rng.below(peers.len());
-            let room = peers.len() < max;
+            // 처음 사람 수가 max여도 늦게 들어오는 사람이 생기게 둘까지 더 받는다.
+            let room = peers.len() < max + 2;
             let p = &mut peers[c];
             // 저장(request-bytes save·snapshot과 같은 길)은 따로 돌린 난수로 끼운다(아래 경로는 그대로 둔다).
             // 숨은 자료·미확정 편집·id를 기다리는 편집이 있어도 실패하지 않는다.
@@ -724,13 +764,18 @@ fn session_fuzz(
                     assert!(known(&warns), "seed {seed} step {step}: 저장 경고 {warns:?}");
                     let meta = wire(&meta);
                     // 저장본 + meta(id 표·숨은 자료)로 연 상태는 확정 상태와 같다(맞춤은 그 뒤 따로 나간다).
-                    let ok = same_but_formats(
+                    let ok = covers(
                         &open_with(&mut DocumentCore::from_bytes(&bytes).unwrap(), &meta).unwrap().0,
                         &p.s.confirmed,
                     );
-                    // 서버는 floor(여기선 0) 뒤 로그를 다시 보내 준다: 이미 가진 rev는 변환 재료만 채운다.
+                    // 실제 서버(doc-sync welcome)처럼: floor는 참가자들이 적용한 rev의 최솟값이고, 늦게 온 쪽에게는
+                    // opsClosure(min(저장본 rev, floor)) 뒤 변경을 모두 준다. 브리지는 첫 변경이 저장본 rev 이하이면
+                    // floor를 그 앞으로 낮춰 넘긴다(collab-client startFloor). 저장본 rev 이하 변경은 변환 재료다.
+                    let floor = w.seen.iter().copied().min().unwrap_or(0) as u64;
+                    let from = ops_closure(&w.log, rev.min(floor));
+                    let start_floor = if from < rev { floor.min(from) } else { floor };
                     let mut core = DocumentCore::from_bytes(&bytes).unwrap();
-                    let mut s = Session::start(&mut core, rev, Some(0), &meta, false).unwrap();
+                    let mut s = Session::start(&mut core, rev, Some(start_floor), &meta, false).unwrap();
                     let warns = s.take_warns();
                     assert!(known(&warns), "seed {seed} step {step}: 열기 경고 {warns:?}");
                     let late = Peer { core, s };
@@ -741,7 +786,7 @@ fn session_fuzz(
                     peers.push(late);
                     ro.push(false);
                     last_edit.push(false);
-                    w.seen.push(0);
+                    w.seen.push(from as usize);
                     continue;
                 }
                 _ => {}
@@ -817,10 +862,22 @@ fn mixed_edit(core: &mut DocumentCore, rng: &mut Rng) {
         })
         .collect();
     let len = core.document.sections[0].paragraphs[0].text.chars().count();
-    let _ = match rng.below(10) {
+    let _ = match rng.below(11) {
         0..=4 => {
             crate::collab::table::tests::random_table_edit(core, rng);
             return;
+        }
+        // 칸 글에 새 글자 모양(지운 행·덮인 칸에만 남는 서식이 생긴다).
+        10 => {
+            let (pi, ci) = crate::collab::table::tests::find_table(core);
+            let Control::Table(t) = &core.document.sections[0].paragraphs[pi].controls[ci] else { unreachable!() };
+            let cell = rng.below(t.cells.len());
+            let n = t.cells[cell].paragraphs[0].text.chars().count();
+            if n == 0 {
+                return;
+            }
+            let look = crate::collab::engine::tests::CHAR_LOOKS[rng.below(crate::collab::engine::tests::CHAR_LOOKS.len())];
+            core.apply_char_format_in_cell_native(0, pi, ci, cell, 0, 0, n, look).map_err(|e| format!("{e:?}"))
         }
         5 if len > 1 => core
             .insert_memo_json_native(0, 0, rng.below(len - 1), 1, r#"{"author":"나","text":"새 메모"}"#)
@@ -863,7 +920,7 @@ fn session_fuzz_objects() {
 
 fn group(n: usize, base: fn() -> DocumentCore) -> (Wire, Vec<Peer>) {
     let peers = (0..n).map(|_| peer(base(), 0, &Value::Null, false)).collect();
-    (Wire { log: Vec::new(), seen: vec![0; n], next_id: 1_000_000, at: Default::default() }, peers)
+    (Wire { log: Vec::new(), seen: vec![0; n], floor: 0, next_id: 1_000_000, at: Default::default() }, peers)
 }
 
 /// 다 주고받아 모으고 검사한다(`first_late`번부터 늦게 연 사람).
@@ -1069,7 +1126,7 @@ fn a_late_joiner_with_hidden_state_follows_merge_split_and_row_undo() {
     let mut core = DocumentCore::from_bytes(&bytes).unwrap();
     let s = Session::start(&mut core, rev, Some(0), &meta, false).unwrap();
     let mut late = Peer { core, s };
-    assert!(same_but_formats(&late.s.st, &peers[0].s.confirmed), "연 상태 = 확정 상태");
+    assert!(covers(&late.s.st, &peers[0].s.confirmed), "연 상태 = 확정 상태");
     let left = capture(&mut late.s.st.clone(), &mut late.core, &mut Counter(SCRATCH_IDS)).unwrap();
     assert!(left.is_empty(), "연 문서 = 연 상태 {left:?}");
     peers.push(late);
@@ -1293,7 +1350,7 @@ fn hidden_pictures_travel_by_reference() {
     let mut s = Session::start(&mut core, rev, Some(0), &meta, false).unwrap();
     assert!(s.take_warns().is_empty());
     if !bins.is_empty() {
-        assert!(same_but_formats(&s.st, &peers[1].s.confirmed), "그림 자료까지 확정 상태와 같다");
+        assert!(covers(&s.st, &peers[1].s.confirmed), "그림 자료까지 확정 상태와 같다");
     }
     peers.push(Peer { core, s });
     w.seen.push(0);

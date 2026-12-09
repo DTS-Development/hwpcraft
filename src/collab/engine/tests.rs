@@ -92,7 +92,7 @@ impl Site {
 }
 
 /// 새 글자 모양을 만드는 서식(쪽마다 같은 번호에 다른 모양이 생긴다).
-const CHAR_LOOKS: &[&str] = &[
+pub(crate) const CHAR_LOOKS: &[&str] = &[
     r#"{"bold":true}"#,
     r#"{"italic":true}"#,
     r#"{"italic":false}"#,
