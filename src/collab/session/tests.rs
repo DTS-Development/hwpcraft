@@ -1348,9 +1348,40 @@ fn first_cell(st: &HwpDoc, tid: u64) -> String {
 /// 받지 않은 채 서버 사본을 청한다. 그 변경을 받지 않은 쪽 저장본으로 다시 열면 함께 계속 편집한다.
 /// 같은 로그를 저장본으로 늦게 들어와 다시 받는 쪽도 같다.
 #[test]
+fn a_bad_id_table_is_refused() {
+    let mut a = peer(crate::collab::table::tests::table_doc(), 0, &Value::Null, false);
+    lease(&mut a, 10_000);
+    let (bytes, meta, rev, _) = a.s.snapshot(&a.core, false).unwrap();
+    let ids: Vec<u64> = serde_json::from_value(meta["ids"].clone()).unwrap();
+    assert!(ids.len() >= 2);
+    for (name, bad) in [
+        ("겹침", { let mut t = ids.clone(); t[1] = t[0]; t }),
+        ("0", { let mut t = ids.clone(); t[0] = 0; t }),
+        ("너무 큼", { let mut t = ids.clone(); t[0] = u64::MAX / 2; t }),
+    ] {
+        let mut m = meta.clone();
+        m["ids"] = serde_json::json!(bad);
+        let mut core = DocumentCore::from_bytes(&bytes).unwrap();
+        let e = Session::start(&mut core, rev, Some(rev), &m, false).err().unwrap_or_else(|| panic!("{name}: 열렸다"));
+        assert!(e.contains("meta.ids"), "{name}: {e}");
+    }
+    // 고치지 않은 meta는 그대로 열린다.
+    let mut core = DocumentCore::from_bytes(&bytes).unwrap();
+    assert!(Session::start(&mut core, rev, Some(rev), &meta, false).is_ok());
+}
+
+#[test]
 fn a_hostile_change_is_refused_without_a_panic() {
     type Evil = fn(&HwpDoc) -> HwpDoc;
-    let cases: [(&str, fn() -> DocumentCore, Evil, &str); 4] = [
+    let cases: [(&str, fn() -> DocumentCore, Evil, &str); 5] = [
+        ("너무 큰 표", crate::collab::table::tests::table_doc, |st| {
+            let mut e = st.clone();
+            let (_, tid) = table_embed(st);
+            let rows = e.seqs.get_mut(&rows_key(tid)).unwrap();
+            let v = rows.0[0].1.clone();
+            rows.0.extend((0..crate::collab::table::MAX_LINES as u64 + 10).map(|i| (800_000_000 + i, v.clone())));
+            e
+        }, "너무 크다"),
         ("구역 늘리기", doc, |st| {
             let mut e = st.clone();
             let sid = st.seq_ids(SECS)[0];

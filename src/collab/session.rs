@@ -755,6 +755,12 @@ fn open_ids(core: &mut DocumentCore, meta: &Value) -> Result<HwpDoc, String> {
                 .iter()
                 .map(|v| v.as_u64().ok_or("meta.ids에 수가 아닌 값"))
                 .collect::<Result<_, _>>()?;
+            // 같은 id가 두 번이면 두 원소가 한 id를 갖고, 터무니없이 큰 id는 임대(minFrom)를 막는다. 쓰는 쪽
+            // (`id_table`)은 방 id 또는 `SCRATCH_IDS + 번호`만 쓴다.
+            let mut seen = std::collections::HashSet::with_capacity(t.len());
+            if t.iter().any(|&id| id == 0 || id > SCRATCH_IDS + t.len() as u64 || !seen.insert(id)) {
+                return Err("저장본 meta.ids가 잘못됐다(0·겹침·범위 밖 id)".into());
+            }
             open_state(core, &mut TableIds(t.iter()))
         }
         None => open_state(core, &mut Counter(0)),

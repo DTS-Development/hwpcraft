@@ -746,6 +746,23 @@ pub fn table_of(st: &HwpDoc, key: &str) -> Option<u64> {
         .and_then(|(k, _)| num(&k["rows:".len()..]))
 }
 
+/// 받은 표 하나의 행·열 수 상한(모델의 `u16` 칸 번호를 넘지 않게)과 칸 수 상한(배치 격자 메모리).
+pub const MAX_LINES: usize = u16::MAX as usize;
+pub const MAX_CELLS: usize = 1 << 20;
+
+/// 행·열 목록을 바꾼 op 뒤 그 표가 상한 안인지. 다른 열쇠는 보지 않는다.
+pub fn check_size(st: &HwpDoc, key: &str) -> Result<(), String> {
+    let Some(t) = key.strip_prefix("rows:").or_else(|| key.strip_prefix("cols:")) else {
+        return Ok(());
+    };
+    let len = |k: String| st.seqs.get(&k).map_or(0, |s| s.0.len());
+    let (nr, nc) = (len(format!("rows:{t}")), len(format!("cols:{t}")));
+    if nr > MAX_LINES || nc > MAX_LINES || nr.saturating_mul(nc) > MAX_CELLS {
+        return Err(format!("받은 표가 너무 크다({nr}행 {nc}열)"));
+    }
+    Ok(())
+}
+
 /// 개체가 개체를 담는 깊이 상한. 실제 문서는 표 속 표·글상자 속 표가 몇 겹이면 끝난다. 받은 상태가
 /// 개체를 제 안에 담거나(고리) 끝없이 담으면 이 깊이에서 받지 않는다.
 pub const MAX_NEST: usize = 32;

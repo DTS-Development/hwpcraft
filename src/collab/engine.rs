@@ -20,7 +20,7 @@ use super::section::{put_section, sec_of, sec_props, sec_reg, sec_refs, sec_valu
 use super::state::{text_op, HwpDoc, HwpOp, IdGen, KeyedSeq};
 use super::story::{obj_ids, obj_kinds, obj_order, paras_to_delta, K_CHAR, K_PARA};
 use super::table::{
-    capture_tables, cell_key, cell_story, obj_keys, table_keys, table_of, Layout, Project,
+    capture_tables, cell_key, cell_story, check_size, obj_keys, table_keys, table_of, Layout, Project,
 };
 use crate::document_core::DocumentCore;
 use crate::model::control::Control;
@@ -452,6 +452,7 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
             }
             let n = note_count(&st.story(key));
             st.apply(op).map_err(|e| e.to_string())?;
+            check_size(st, key)?;
             if let HwpOp::Text(t) = op {
                 notes |= n != note_count(&st.story(&t.key));
             }
