@@ -45,6 +45,8 @@ use crate::renderer::DEFAULT_DPI;
 #[cfg(target_arch = "wasm32")]
 mod bitmap_raster;
 mod canvas_metrics;
+/// 같은 곳 동시 편집(sync) 세션.
+mod collab_sync;
 mod footnote_shape;
 mod form_action;
 mod host_font_environment;

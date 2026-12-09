@@ -1,0 +1,850 @@
+//! 호스트 중계(open 옵션 `sync`): 부모 창과 주고받는 `hwpcraft:collab-*` 메시지를 차례대로 받아 상태·문서를 맞춘다.
+//!
+//! 호스트에서: `collab-sync-state {rev, reset, floor, meta}`(시작·다시 열기는 [`Session::start`]·[`Session::reset`],
+//! 그 밖은 [`Session::welcome`]), `collab-apply {changes, floor}`, `collab-ids {from, count | error, code}`,
+//! `collab-reject {seq, reason}`([`Session::message`]). 호스트로: `collab-changed`·`collab-id-lease`·`collab-resync`
+//! ([`Session::take_outbox`]). word(`host_sync.rs`)와 같은 규칙: rev 건너뜀·받을 수 없는 변경은 resync, `stale`은 지금
+//! rev에서 다시 내고 같은 rev에서 거듭되면 resync, `invalid`·`limit`은 묶음을 반씩 줄여 잠시 뒤 다시.
+//!
+//! 편집기는 명령이 끝날 때마다 [`Session::edited`]로 문서가 달라진 만큼을 잡는다. id가 모자라면 그 편집은 문서에
+//! 남겨 둔 채 받은 변경을 붙들고 임대를 청하며, 임대가 오면 다시 잡는다(잡기는 차분이라 한 번만 나간다).
+
+use std::collections::{BTreeMap, VecDeque};
+
+use craft_collab_ot::client::{Entry, SyncClient};
+use craft_collab_ot::core::{transform_seq, Doc, Invert};
+use craft_collab_ot::reg::RegOp;
+use craft_collab_ot::seq::SeqOp;
+use serde_json::{json, Value};
+
+use super::cursor::{shift, Pos};
+use super::engine::{apply_local, apply_remote, body_key, capture, capture_step, open_state, SECS};
+use super::history::History;
+use super::object::inner_key;
+use super::state::{text_op, Counter, HwpDoc, HwpOp, IdGen, KeyedSeq};
+use super::story::obj_ids;
+use super::table::{cell_key, cols_key, rows_key};
+use crate::document_core::DocumentCore;
+
+/// 메시지 접두어.
+const PREFIX: &str = "hwpcraft";
+/// 한 번에 청하는 id 수. 받은 가장 큰 임대의 1/4 아래로 남으면 미리 청한다.
+pub const LEASE: u64 = 4096;
+/// 한 묶음의 op 수 상한(서버는 2,000까지 받는다).
+const MAX_BUNDLE_OPS: usize = 1_000;
+/// 한 묶음의 op JSON 크기 상한(서버는 1 MiB 넘는 변경을 거절한다). op 하나가 이보다 크면 그 편집은 되돌린다.
+pub const MAX_BUNDLE_BYTES: usize = 960 * 1024;
+/// `invalid`·`limit` 거절 뒤 다시 보내기까지 기다리는 시간(ms).
+const REFUSED_RETRY_MS: f64 = 5000.0;
+/// 잠깐의 임대 거절(`rate`·`store`) 뒤 다시 청하기까지(ms).
+const LEASE_RETRY_MS: f64 = 3000.0;
+/// 문서가 이미 쓰는 id 밑의 임대를 받으면 다시 청하는 횟수.
+const LOW_GRANT_RETRIES: u8 = 2;
+/// 받은 변경을 붙들어 두는 개수 상한(넘으면 resync).
+const HELD_MAX: usize = 10_000;
+/// 되돌리려고 잠깐 쓰는 id(서버 구간과 겹치지 않는 곳).
+const SCRATCH_IDS: u64 = 1 << 52;
+
+/// 서버가 연결마다 준 id 구간들.
+#[derive(Clone, Debug, Default)]
+struct IdPool {
+    ranges: VecDeque<(u64, u64)>,
+    biggest: u64,
+    /// 빈손으로 돌아간 적이 있다.
+    starved: bool,
+}
+
+impl IdPool {
+    fn add(&mut self, from: u64, count: u64) {
+        if count > 0 {
+            self.ranges.push_back((from, from.saturating_add(count)));
+            self.biggest = self.biggest.max(count);
+        }
+    }
+    fn available(&self) -> u64 {
+        self.ranges.iter().map(|(a, b)| b - a).sum()
+    }
+    fn is_low(&self) -> bool {
+        self.available() < (self.biggest / 4).max(1)
+    }
+}
+
+impl IdGen for IdPool {
+    fn next_id(&mut self) -> Option<u64> {
+        while let Some((a, b)) = self.ranges.front_mut() {
+            if a < b {
+                *a += 1;
+                return Some(*a - 1);
+            }
+            self.ranges.pop_front();
+        }
+        self.starved = true;
+        None
+    }
+}
+
+/// 저장본 meta의 id 표를 문서 순서대로 내준다.
+struct TableIds<'t>(std::slice::Iter<'t, u64>);
+
+impl IdGen for TableIds<'_> {
+    fn next_id(&mut self) -> Option<u64> {
+        self.0.next().copied()
+    }
+}
+
+/// 한 번의 [`Session::edited`] 결과.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edited {
+    /// 바뀐 것이 없다.
+    Nothing,
+    /// 잡아서 보낼 묶음에 쌓았다.
+    Sent,
+    /// id를 기다린다: 편집은 문서에 남아 있고 임대가 오면 나간다(그동안 받은 변경은 붙든다).
+    Waiting,
+    /// 거절해 문서에서 되돌렸다(까닭은 `notices`).
+    Reverted,
+}
+
+pub struct Session {
+    /// 문서의 투영(확정 + 내 미확정 편집).
+    pub st: HwpDoc,
+    /// 서버가 확정한 상태.
+    confirmed: HwpDoc,
+    sc: SyncClient<HwpOp>,
+    pub hist: History,
+    pool: IdPool,
+    read_only: bool,
+    /// 호스트로 보낼 메시지.
+    outbox: Vec<Value>,
+    /// 사용자에게 보일 안내.
+    notices: Vec<String>,
+    /// resync를 청했다: 새 sync-state(reset)가 올 때까지 받지도 보내지도 않는다.
+    resyncing: bool,
+    /// 잡지 못한(id를 기다리는) 편집이 문서에 있다.
+    waiting: bool,
+    /// 그동안 받은 메시지.
+    held: VecDeque<Value>,
+    lease_out: bool,
+    lease_denied: Option<String>,
+    lease_retry_at: Option<f64>,
+    lease_retried: bool,
+    low_grants: u8,
+    stale_at: Option<u64>,
+    ops_cap: Option<usize>,
+    hold_until: Option<f64>,
+    /// 세션이 문서를 고쳤다(받은 변경·되돌리기·거절한 편집 되돌림): 편집기가 다시 조판해야 한다.
+    touched: bool,
+    /// 받은 변경·되돌리기를 따라 옮길 위치들(내 캐럿·남의 커서). 편집기가 채우고 읽는다.
+    pub tracked: Vec<Pos>,
+}
+
+impl Session {
+    /// 저장본(`rev`)으로 연 문서에서 시작한다. `meta.ids`가 있으면 방의 id를 그대로 쓴다.
+    pub fn start(
+        core: &mut DocumentCore,
+        rev: u64,
+        floor: Option<u64>,
+        meta: &Value,
+        read_only: bool,
+    ) -> Result<Self, String> {
+        let st = open_with(core, meta)?;
+        let mut sc = SyncClient::new(rev, 0);
+        if let Some(f) = floor {
+            sc.welcome_floor(f);
+        }
+        Ok(Session {
+            confirmed: st.clone(),
+            st,
+            sc,
+            hist: History::default(),
+            pool: IdPool::default(),
+            read_only,
+            outbox: Vec::new(),
+            notices: Vec::new(),
+            resyncing: false,
+            waiting: false,
+            held: VecDeque::new(),
+            lease_out: false,
+            lease_denied: None,
+            lease_retry_at: None,
+            lease_retried: false,
+            low_grants: 0,
+            stale_at: None,
+            ops_cap: None,
+            hold_until: None,
+            touched: false,
+            tracked: Vec::new(),
+        })
+    }
+
+    pub fn rev(&self) -> u64 {
+        self.sc.rev()
+    }
+
+    pub fn resyncing(&self) -> bool {
+        self.resyncing
+    }
+
+    pub fn waiting(&self) -> bool {
+        self.waiting
+    }
+
+    pub fn take_outbox(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.outbox)
+    }
+
+    pub fn take_notices(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notices)
+    }
+
+    /// 지난번 뒤로 세션이 문서를 고쳤는지(그러면 다시 조판한다).
+    pub fn take_touched(&mut self) -> bool {
+        std::mem::take(&mut self.touched)
+    }
+
+    /// 다시 시작하지 않는 sync-state(재접속 welcome): floor만 다시 잡는다. resync 중이면 무시한다.
+    pub fn welcome(&mut self, floor: Option<u64>) {
+        if let (false, Some(f)) = (self.resyncing, floor) {
+            self.sc.welcome_floor(f);
+        }
+    }
+
+    /// 새 저장본(`rev`)으로 다시 열었다(reset). 미확정 편집은 옛 확정 → 새 저장본의 차이 위로 옮겨 다시 얹는다.
+    /// 얹지 못한 편집 수를 돌려준다(meta에 id 표가 없으면 id가 달라 모두 잃는다). 되돌리기 목록은 비운다.
+    pub fn reset(
+        &mut self,
+        core: &mut DocumentCore,
+        rev: u64,
+        floor: Option<u64>,
+        meta: &Value,
+    ) -> Result<usize, String> {
+        let pending = self.sc.reset(rev);
+        if let Some(f) = floor {
+            self.sc.welcome_floor(f);
+        }
+        let mut st = open_with(core, meta)?;
+        let has_table = meta.get("ids").is_some_and(Value::is_array);
+        let theirs = state_diff(&self.confirmed, &st);
+        let (mine, _) = transform_seq(&pending, &theirs, false);
+        self.confirmed = st.clone();
+        let mut probe = st.clone();
+        let fits = has_table && mine.iter().all(|op| probe.apply(op).is_ok());
+        let lost = if fits {
+            if !mine.is_empty() {
+                apply_remote(&mut st, core, &mine)?;
+            }
+            0
+        } else {
+            pending.len()
+        };
+        self.st = st;
+        self.touched = true;
+        if fits && !mine.is_empty() && !self.read_only {
+            self.sc.local_edit(mine);
+        }
+        self.settle(core)?;
+        self.hist = History::default();
+        self.resyncing = false;
+        self.waiting = false;
+        self.held.clear();
+        self.stale_at = None;
+        self.ops_cap = None;
+        self.hold_until = None;
+        if lost > 0 {
+            self.notices
+                .push(format!("서버와 다시 맞추는 동안 편집 {lost}개를 잃었습니다."));
+        }
+        Ok(lost)
+    }
+
+    /// 호스트 메시지 하나(`collab-apply`·`collab-ids`·`collab-reject`).
+    pub fn message(&mut self, core: &mut DocumentCore, m: &Value, now: f64) {
+        let ty = m.get("type").and_then(Value::as_str).unwrap_or("");
+        let Some(kind) = ty.strip_prefix(PREFIX).and_then(|t| t.strip_prefix(':')) else {
+            return;
+        };
+        match kind {
+            "collab-apply" if self.waiting => {
+                if self.held.len() >= HELD_MAX {
+                    return self.resync("id를 기다리는 동안 받은 변경이 너무 많다");
+                }
+                self.held.push_back(m.clone());
+            }
+            "collab-apply" if !self.resyncing => self.apply_changes(core, m),
+            "collab-reject" => self.on_reject(m, now),
+            "collab-ids" => self.on_ids(core, m, now),
+            _ => {}
+        }
+    }
+
+    /// 명령이 끝났다: 문서가 상태와 달라진 만큼을 잡아 한 단계로 쌓는다(`merge`면 맨 위 단계에 합친다).
+    pub fn edited(&mut self, core: &mut DocumentCore, merge: bool, now: f64) -> Edited {
+        if self.read_only {
+            return Edited::Nothing;
+        }
+        let r = capture_step(&mut self.st, core, &mut self.pool);
+        let out = match r {
+            Ok((ops, _)) if ops.is_empty() => Edited::Nothing,
+            Ok((ops, inv)) => {
+                if let Some(n) = ops.iter().map(op_bytes).find(|&n| n > MAX_BUNDLE_BYTES) {
+                    // 서버가 받지 못할 크기(큰 그림): 그 편집을 되돌린다.
+                    self.touched = true;
+                    match apply_local(&mut self.st, core, &inv) {
+                        Ok(_) => {
+                            self.notices.push(format!(
+                                "편집이 너무 커서({}KiB) 함께 쓸 수 없어 되돌렸습니다.",
+                                n / 1024
+                            ));
+                            Edited::Reverted
+                        }
+                        Err(e) => {
+                            self.resync(&format!("큰 편집을 되돌리지 못했다: {e}"));
+                            Edited::Reverted
+                        }
+                    }
+                } else {
+                    self.hist.push(inv, merge);
+                    self.sc.local_edit(ops);
+                    Edited::Sent
+                }
+            }
+            Err(_) if std::mem::take(&mut self.pool.starved) => {
+                if let Some(why) = self.lease_denied.clone() {
+                    self.drop_uncaptured(core, &why);
+                    Edited::Reverted
+                } else {
+                    self.waiting = true;
+                    if !self.lease_out && self.lease_retry_at.is_none() {
+                        self.ask_lease();
+                    }
+                    Edited::Waiting
+                }
+            }
+            Err(e) => {
+                // 잡을 수 없는 편집(지원하지 않는 구조 변경 등): 문서가 상태와 갈라졌으니 서버 사본으로 다시 연다.
+                self.resync(&format!("편집을 잡지 못했다: {e}"));
+                Edited::Reverted
+            }
+        };
+        if out != Edited::Waiting && self.waiting {
+            self.waiting = false;
+            self.release_held(core, now);
+        }
+        out
+    }
+
+    /// 내 맨 위 단계를 되돌린다(`redo`면 다시 한다). 한 것이 있으면 참.
+    pub fn undo(&mut self, core: &mut DocumentCore, redo: bool) -> bool {
+        if self.read_only || self.waiting {
+            return false;
+        }
+        let r = if redo {
+            self.hist.redo(&mut self.st, core, &mut self.pool)
+        } else {
+            self.hist.undo(&mut self.st, core, &mut self.pool)
+        };
+        match r {
+            Ok(Some(s)) => {
+                self.touched = true;
+                shift(&mut self.tracked, &s.ops);
+                self.sc.local_edit(s.ops);
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                self.resync(&format!("되돌리기를 반영하지 못했다: {e}"));
+                false
+            }
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.read_only && self.hist.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.read_only && self.hist.can_redo()
+    }
+
+    /// 보낼 것(다음 묶음, 미리 청할 임대)을 outbox에 쌓는다.
+    pub fn pump(&mut self, now: f64) {
+        if self.resyncing || self.read_only {
+            return;
+        }
+        let retry_due = self.lease_retry_at.is_some_and(|t| now >= t);
+        if retry_due {
+            self.lease_retry_at = None;
+        }
+        let low = self.pool.is_low() && !self.lease_retried;
+        if !self.lease_out
+            && self.lease_denied.is_none()
+            && self.lease_retry_at.is_none()
+            && (retry_due || low)
+        {
+            self.ask_lease();
+        }
+        if self.hold_until.is_some_and(|t| now < t) {
+            return;
+        }
+        self.hold_until = None;
+        let cap = self.ops_cap.unwrap_or(MAX_BUNDLE_OPS);
+        // 크기 상한 안에서 앞에서부터.
+        let mut n = 0;
+        let mut size = 0;
+        for op in self.sc.buffered().iter().take(cap) {
+            size += op_bytes(op);
+            if n > 0 && size > MAX_BUNDLE_BYTES {
+                break;
+            }
+            n += 1;
+        }
+        if let Some(b) = self.sc.next_send_upto(n.max(1)) {
+            self.outbox.push(json!({
+                "type": format!("{PREFIX}:collab-changed"),
+                "seq": b.seq,
+                "region": "doc",
+                "kind": "ops",
+                "data": { "v": 1, "ops": wire_out(&b.ops) },
+                "baseRev": b.base,
+            }));
+        }
+    }
+
+    /// 다음에 다시 볼 때까지(ms). 기다릴 것이 없으면 `None`.
+    pub fn wake_in(&self, now: f64) -> Option<f64> {
+        let at = [self.hold_until, self.lease_retry_at]
+            .into_iter()
+            .flatten()
+            .reduce(f64::min)?;
+        Some((at - now).max(0.0))
+    }
+
+    /// 서버가 확정한 문서의 바이트(열 때 형식, `hwpx`면 HWPX)와 저장본 meta(`ids`), 그 rev.
+    /// 미확정 편집은 바이트에 들어가지 않는다.
+    pub fn snapshot(&self, core: &DocumentCore, hwpx: bool) -> Result<(Vec<u8>, Value, u64), String> {
+        let export = |c: &DocumentCore| {
+            if hwpx {
+                c.export_hwpx_native()
+            } else {
+                c.export_hwp_native()
+            }
+            .map_err(|e| format!("저장: {e}"))
+        };
+        let reopen = |b: &[u8]| DocumentCore::from_bytes(b).map_err(|e| format!("다시 열기: {e}"));
+        let mut bytes = export(core)?;
+        let mut snap = reopen(&bytes)?;
+        if self.st != self.confirmed {
+            // 확정 상태로: 미확정 편집을 확정 상태에서 차례로 적용하며 만든 되돌림을 문서 사본에 반영한다.
+            let mut probe = self.confirmed.clone();
+            let mut inv = Vec::new();
+            for op in self.sc.pending() {
+                inv.splice(0..0, op.invert(&probe));
+                probe.apply(&op).map_err(|e| e.to_string())?;
+            }
+            let mut st = self.st.clone();
+            apply_remote(&mut st, &mut snap, &inv)?;
+            bytes = export(&snap)?;
+            snap = reopen(&bytes)?;
+        }
+        let ids = id_table(&self.confirmed, &mut snap)?;
+        Ok((bytes, json!({ "ids": ids }), self.sc.rev()))
+    }
+
+    // ───────────────────────────── 안쪽 ─────────────────────────────
+
+    fn apply_changes(&mut self, core: &mut DocumentCore, m: &Value) {
+        let Some(changes) = m.get("changes").and_then(Value::as_array) else {
+            return;
+        };
+        for c in changes {
+            let rev = c.get("rev").and_then(Value::as_u64);
+            let ops = c.pointer("/data/ops").cloned().and_then(wire_in);
+            let (Some(rev), Some(ops)) = (rev, ops) else {
+                return self.resync("호스트가 준 변경을 읽지 못했다");
+            };
+            let e = Entry {
+                rev,
+                base: c.get("baseRev").and_then(Value::as_u64).unwrap_or(0),
+                own: c.get("own").and_then(Value::as_bool) == Some(true),
+                ops,
+            };
+            let r = match self.sc.receive(&e) {
+                Ok(r) => r,
+                Err(err) => return self.resync(&err.to_string()),
+            };
+            if r.own {
+                self.stale_at = None;
+                self.ops_cap = None;
+            }
+            for op in &r.confirmed {
+                if let Err(err) = self.confirmed.apply(op) {
+                    return self.resync(&format!("확정 상태에 반영하지 못했다: {err}"));
+                }
+            }
+            if r.local.is_empty() {
+                continue;
+            }
+            self.touched = true;
+            if let Err(err) = apply_remote(&mut self.st, core, &r.local) {
+                return self.resync(&format!("받은 변경을 반영하지 못했다: {err}"));
+            }
+            shift(&mut self.tracked, &r.local);
+            self.hist.rebase(&r.local);
+            // 반영 뒤 저장본 맞춤: 모든 쪽이 같은 값을 낸다. 내 편집이 아니니 되돌리기 목록은 그 위로 옮긴다.
+            if let Err(err) = self.settle(core) {
+                return self.resync(&err);
+            }
+        }
+        if let Some(f) = m.get("floor").and_then(Value::as_u64) {
+            self.sc.set_floor(f);
+        }
+    }
+
+    /// 반영 뒤 맞춤을 잡아 보낸다(보기 전용은 상태에만).
+    fn settle(&mut self, core: &mut DocumentCore) -> Result<(), String> {
+        let fix = capture(&mut self.st, core, &mut self.pool).map_err(|e| {
+            self.pool.starved = false;
+            format!("반영 뒤 맞춤을 잡지 못했다: {e}")
+        })?;
+        if !fix.is_empty() {
+            shift(&mut self.tracked, &fix);
+            self.hist.rebase(&fix);
+            if !self.read_only {
+                self.sc.local_edit(fix);
+            }
+        }
+        Ok(())
+    }
+
+    fn release_held(&mut self, core: &mut DocumentCore, now: f64) {
+        while !self.waiting {
+            let Some(m) = self.held.pop_front() else { break };
+            self.message(core, &m, now);
+        }
+    }
+
+    /// 잡지 못한 편집을 문서에서 지운다: 잠깐 쓰는 id로 잡은 뒤 곧바로 되돌린다.
+    fn drop_uncaptured(&mut self, core: &mut DocumentCore, why: &str) {
+        self.touched = true;
+        let mut scratch = Counter(SCRATCH_IDS);
+        let r = capture_step(&mut self.st, core, &mut scratch)
+            .and_then(|(_, inv)| apply_local(&mut self.st, core, &inv));
+        match r {
+            Ok(_) => self
+                .notices
+                .push(format!("명령을 실행하지 못했습니다: {why}")),
+            Err(e) => self.resync(&format!("잡지 못한 편집을 지우지 못했다: {e}")),
+        }
+    }
+
+    fn on_reject(&mut self, m: &Value, now: f64) {
+        if self.resyncing {
+            return;
+        }
+        let reason = m.get("reason").and_then(Value::as_str).unwrap_or("unknown");
+        let seq = m.get("seq").and_then(Value::as_u64);
+        let Some(out) = self.sc.resend().map(|b| (b.seq, b.ops.len())) else {
+            return;
+        };
+        if seq.is_some_and(|s| s != out.0) {
+            return;
+        }
+        match reason {
+            "stale" => {
+                let at = self.sc.rev();
+                if self.stale_at == Some(at) {
+                    self.stale_at = None;
+                    return self.resync("같은 rev에서 stale 거절이 거듭됐다");
+                }
+                self.stale_at = Some(at);
+                self.sc.requeue();
+            }
+            "invalid" | "limit" => {
+                let cap = self.ops_cap.unwrap_or(MAX_BUNDLE_OPS).min(out.1);
+                if cap <= 1 {
+                    return self.resync(&format!("크기와 상관없이 거절됐다({reason})"));
+                }
+                self.sc.requeue();
+                self.ops_cap = Some((cap / 2).max(1));
+                self.hold_until = Some(now + REFUSED_RETRY_MS);
+            }
+            _ => self.resync(&format!("서버가 변경을 거절했다({reason})")),
+        }
+    }
+
+    fn on_ids(&mut self, core: &mut DocumentCore, m: &Value, now: f64) {
+        self.lease_out = false;
+        let count = m.get("count").and_then(Value::as_u64).unwrap_or(0);
+        if count == 0 {
+            let code = m.get("code").and_then(Value::as_str).unwrap_or("unknown");
+            let why = match code {
+                "exhausted" => "문서에서 더 내줄 id가 없습니다".to_string(),
+                "user-cap" => "이 문서에서 쓸 수 있는 id를 다 썼습니다".to_string(),
+                "view-role" => "보기 전용입니다".to_string(),
+                "min-from" => "문서의 id가 너무 커서 서버가 더 내줄 수 없습니다".to_string(),
+                _ => m
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("서버가 id를 주지 않았습니다")
+                    .chars()
+                    .take(200)
+                    .collect(),
+            };
+            let temporary = matches!(code, "rate" | "store");
+            if temporary && !self.lease_retried {
+                self.lease_retried = true;
+                self.lease_retry_at = Some(now + LEASE_RETRY_MS);
+            } else {
+                if !temporary {
+                    self.lease_denied = Some(why.clone());
+                }
+                if self.waiting {
+                    self.drop_uncaptured(core, &why);
+                    self.waiting = false;
+                    self.release_held(core, now);
+                }
+            }
+            return;
+        }
+        let Some(from) = m.get("from").and_then(Value::as_u64) else {
+            return;
+        };
+        if from <= max_id(&self.st) {
+            self.low_grants += 1;
+            if self.low_grants <= LOW_GRANT_RETRIES {
+                self.ask_lease();
+            } else {
+                let why = "서버가 문서가 이미 쓰는 id를 주었습니다".to_string();
+                self.lease_denied = Some(why.clone());
+                if self.waiting {
+                    self.drop_uncaptured(core, &why);
+                    self.waiting = false;
+                    self.release_held(core, now);
+                }
+            }
+            return;
+        }
+        self.low_grants = 0;
+        self.pool.add(from, count);
+        self.lease_denied = None;
+        self.lease_retried = false;
+        self.lease_retry_at = None;
+        if self.waiting {
+            // 붙든 편집을 다시 잡는다(또 모자라면 다시 기다린다).
+            self.edited(core, false, now);
+        }
+    }
+
+    fn ask_lease(&mut self) {
+        let min_from = max_id(&self.st).min(u64::from(u32::MAX));
+        self.lease_out = true;
+        self.outbox.push(json!({
+            "type": format!("{PREFIX}:collab-id-lease"),
+            "n": LEASE,
+            "minFrom": min_from,
+        }));
+    }
+
+    /// 서버 사본으로 다시 열어 달라고 청한다. 새 sync-state(reset)까지 받지도 보내지도 않는다.
+    fn resync(&mut self, why: &str) {
+        if self.resyncing {
+            return;
+        }
+        self.resyncing = true;
+        self.outbox.push(json!({
+            "type": format!("{PREFIX}:collab-resync"),
+            "reason": why.chars().take(200).collect::<String>(),
+        }));
+        self.notices
+            .push("동시 편집이 서버와 다시 맞추는 중입니다.".to_string());
+    }
+}
+
+/// 레지스터에 null을 적는 op의 전송 꼴. `RegOp`의 `"v": null`은 받는 쪽에서 지우기(None)로 읽히므로
+/// (캡션을 없앤 표·이름을 지운 칸 값이 지우기로 바뀌어 받는 쪽에 옛 값이 남는다) 이 표시로 바꿔 보낸다.
+const WIRE_NULL: &str = "$null";
+
+fn wire_out(ops: &[HwpOp]) -> Value {
+    Value::Array(
+        ops.iter()
+            .map(|op| match op {
+                HwpOp::Reg(RegOp { key, value: Some(Value::Null) }) => {
+                    json!({ "t": "reg", "key": key, "v": { WIRE_NULL: 1 } })
+                }
+                op => serde_json::to_value(op).unwrap_or(Value::Null),
+            })
+            .collect(),
+    )
+}
+
+fn wire_in(v: Value) -> Option<Vec<HwpOp>> {
+    let mut ops = serde_json::from_value::<Vec<HwpOp>>(v).ok()?;
+    for op in &mut ops {
+        if let HwpOp::Reg(RegOp { value: Some(v), .. }) = op {
+            if v.as_object().is_some_and(|o| o.len() == 1 && o.contains_key(WIRE_NULL)) {
+                *v = Value::Null;
+            }
+        }
+    }
+    Some(ops)
+}
+
+fn op_bytes(op: &HwpOp) -> usize {
+    serde_json::to_vec(op).map(|v| v.len()).unwrap_or(usize::MAX)
+}
+
+/// meta의 id 표(있으면)로 처음 상태를 만든다.
+fn open_with(core: &mut DocumentCore, meta: &Value) -> Result<HwpDoc, String> {
+    match meta.get("ids").and_then(Value::as_array) {
+        Some(a) => {
+            let t: Vec<u64> = a
+                .iter()
+                .map(|v| v.as_u64().ok_or("meta.ids에 수가 아닌 값"))
+                .collect::<Result<_, _>>()?;
+            open_state(core, &mut TableIds(t.iter()))
+        }
+        None => open_state(core, &mut Counter(0)),
+    }
+}
+
+/// 상태가 쓰는 가장 큰 id(구역·개체·행·열). 임대를 청할 때 `minFrom`.
+pub fn max_id(st: &HwpDoc) -> u64 {
+    let seqs = st.seqs.values().flat_map(|s| s.0.iter().map(|e| e.0));
+    let objs = st.text.0.values().flat_map(obj_ids);
+    seqs.chain(objs).max().unwrap_or(0)
+}
+
+/// 저장본 meta의 id 표: `snap`(확정 상태로 만든 문서)을 처음 열 때 문서 순서로 뽑는 id마다 방의 id.
+/// 그 표로 다시 열면 `live`와 같은 상태가 되는지 확인한다.
+pub fn id_table(live: &HwpDoc, snap: &mut DocumentCore) -> Result<Vec<u64>, String> {
+    let fresh = open_state(snap, &mut Counter(0))?;
+    let map = pair_ids(live, &fresh);
+    let n = max_id(&fresh);
+    let table: Vec<u64> = (1..=n)
+        .map(|k| map.get(&k).copied().unwrap_or(SCRATCH_IDS + k))
+        .collect();
+    let again = open_state(snap, &mut TableIds(table.iter()))?;
+    if !same_but_formats(&again, live) {
+        return Err("저장본을 id 표로 다시 열어도 확정 상태와 같지 않다".into());
+    }
+    Ok(table)
+}
+
+/// 서식 내용(`k:`)은 문서가 쓰지 않는 것도 남아 있을 수 있어 빼고 비교한다(내용이 이름이라 무해하다).
+fn same_but_formats(a: &HwpDoc, b: &HwpDoc) -> bool {
+    let strip = |d: &HwpDoc| {
+        let mut d = d.clone();
+        d.reg
+            .0
+            .retain(|k, _| !k.starts_with(super::formats::K_PREFIX));
+        d.canon()
+    };
+    strip(a) == strip(b)
+}
+
+/// 같은 모양의 두 상태에서 `fresh id -> live id` 짝. 구역 차례, 스토리의 개체 차례, 표의 행·열 차례, 개체 속
+/// 스토리를 따라간다.
+fn pair_ids(live: &HwpDoc, fresh: &HwpDoc) -> BTreeMap<u64, u64> {
+    let mut map = BTreeMap::new();
+    let mut stories = Vec::new();
+    for (f, l) in fresh.seq_ids(SECS).into_iter().zip(live.seq_ids(SECS)) {
+        map.insert(f, l);
+        stories.push((body_key(f), body_key(l)));
+    }
+    while let Some((fk, lk)) = stories.pop() {
+        for (f, l) in obj_ids(&fresh.story(&fk))
+            .into_iter()
+            .zip(obj_ids(&live.story(&lk)))
+        {
+            map.insert(f, l);
+            let pre = inner_key(f, "");
+            for k in fresh.text.0.keys().filter(|k| k.starts_with(&pre)) {
+                stories.push((k.clone(), inner_key(l, &k[pre.len()..])));
+            }
+            let pairs = |key: fn(u64) -> String| -> Vec<(u64, u64)> {
+                fresh
+                    .seq_ids(&key(f))
+                    .into_iter()
+                    .zip(live.seq_ids(&key(l)))
+                    .collect()
+            };
+            let (rows, cols) = (pairs(rows_key), pairs(cols_key));
+            for &(fr, lr) in &rows {
+                map.insert(fr, lr);
+                for &(fc, lc) in &cols {
+                    let k = cell_key(fr, fc);
+                    if fresh.text.0.contains_key(&k) {
+                        stories.push((k, cell_key(lr, lc)));
+                    }
+                }
+            }
+            for (fc, lc) in cols {
+                map.insert(fc, lc);
+            }
+        }
+    }
+    map
+}
+
+/// `from`을 `to`로 만드는 op 열(같은 id는 같은 것이라고 본다).
+pub fn state_diff(from: &HwpDoc, to: &HwpDoc) -> Vec<HwpOp> {
+    let mut out = Vec::new();
+    for (k, v) in &to.reg.0 {
+        if from.reg.0.get(k) != Some(v) {
+            out.push(HwpOp::Reg(RegOp::set(k.clone(), v.clone())));
+        }
+    }
+    let keys: std::collections::BTreeSet<&String> =
+        from.seqs.keys().chain(to.seqs.keys()).collect();
+    for key in keys {
+        let mut cur: Vec<(u64, Value)> = from.seqs.get(key).map(|s| s.0.clone()).unwrap_or_default();
+        let want: Vec<(u64, Value)> = to.seqs.get(key).map(|s| s.0.clone()).unwrap_or_default();
+        let mut ops = Vec::new();
+        // 없어진 것과 값이 바뀐 것을 뒤에서부터 지운다.
+        for i in (0..cur.len()).rev() {
+            if !want.contains(&cur[i]) {
+                ops.push(SeqOp::Del { i, id: cur[i].0 });
+                cur.remove(i);
+            }
+        }
+        for (i, w) in want.iter().enumerate() {
+            if cur.get(i) == Some(w) {
+                continue;
+            }
+            match cur.iter().position(|c| c == w) {
+                Some(j) => {
+                    ops.push(SeqOp::Mov { id: w.0, from: j, to: i });
+                    let e = cur.remove(j);
+                    cur.insert(i, e);
+                }
+                None => {
+                    ops.push(SeqOp::Ins { i, id: w.0, v: w.1.clone() });
+                    cur.insert(i, w.clone());
+                }
+            }
+        }
+        out.extend(ops.into_iter().map(|op| {
+            HwpOp::Seq(KeyedSeq {
+                key: key.clone(),
+                op,
+            })
+        }));
+    }
+    let keys: std::collections::BTreeSet<&String> =
+        from.text.0.keys().chain(to.text.0.keys()).collect();
+    for key in keys {
+        let (a, b) = (from.story(key), to.story(key));
+        if a != b {
+            out.push(text_op(key, a.diff(&b)));
+        }
+    }
+    for k in from.reg.0.keys() {
+        if !to.reg.0.contains_key(k) {
+            out.push(HwpOp::Reg(RegOp::del(k.clone())));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;

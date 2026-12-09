@@ -6,6 +6,7 @@
 //!
 //! 이 모듈의 정보(개체 id 등)는 HWP 레코드에 들어가지 않는다 — 내보낸 문서에는 동기화 자료가 없다.
 
+pub mod cursor;
 pub mod engine;
 pub mod formats;
 pub mod history;
@@ -13,5 +14,6 @@ pub mod object;
 pub mod table;
 pub mod reconcile;
 pub mod section;
+pub mod session;
 pub mod state;
 pub mod story;
