@@ -256,6 +256,55 @@ fn a_picture_over_the_change_limit_is_reverted() {
     assert!(!a.s.can_undo());
 }
 
+/// 되돌려 보내지 않은 편집(너무 큰 편집, id를 받지 못한 편집)이 만든 새 서식 내용(`k:`)은 상태에도 남기지
+/// 않는다. 남기면 같은 서식을 다시 쓸 때 `k:`를 보내지 않아 남이 그 서식을 찾지 못한다.
+#[test]
+fn a_dropped_edit_leaves_no_unsent_format() {
+    for big in [true, false] {
+        let (mut a, mut b) = (peer(doc(), 0, &Value::Null, false), peer(doc(), 0, &Value::Null, false));
+        lease(&mut b, 20_000);
+        let mut hub = Hub::new(2);
+        let bold = r#"{"bold":true,"italic":true}"#;
+        if big {
+            lease(&mut a, 10_000);
+            let mut seed = 7u32;
+            let img = image::RgbImage::from_fn(700, 700, |_, _| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let b = seed.to_le_bytes();
+                image::Rgb([b[1], b[2], b[3]])
+            });
+            let mut out = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+            a.core.apply_char_format_native(0, 0, 0, 2, bold).unwrap();
+            a.core
+                .insert_picture_native(0, 0, 1, &[], &out.into_inner(), 3000, 2000, 700, 700, "png", "큰 그림", None, None)
+                .unwrap();
+            assert_eq!(a.s.edited(&mut a.core, false, 0.0), Edited::Reverted);
+        } else {
+            a.core.apply_char_format_native(0, 0, 0, 2, bold).unwrap();
+            a.core
+                .insert_picture_native(0, 0, 1, &[], &png(3), 3000, 2000, 2, 2, "png", "그림", None, None)
+                .unwrap();
+            assert_eq!(a.s.edited(&mut a.core, false, 0.0), Edited::Waiting);
+            a.s.message(
+                &mut a.core,
+                &json!({ "type": "hwpcraft:collab-ids", "from": 0, "count": 0, "code": "exhausted", "error": "x" }),
+                0.0,
+            );
+            lease(&mut a, 10_000);
+        }
+        a.s.take_notices();
+        let d = state_diff(&a.s.confirmed, &a.s.st);
+        assert!(d.is_empty(), "big {big}: 보내지 않은 것이 상태에 남았다 {d:?}");
+        // 같은 서식을 다시 쓰면 이번에는 서식 내용도 함께 간다.
+        a.core.apply_char_format_native(0, 0, 0, 2, bold).unwrap();
+        assert_eq!(a.s.edited(&mut a.core, false, 0.0), Edited::Sent);
+        hub.settle(&mut [&mut a, &mut b]);
+        assert!(!b.s.resyncing(), "big {big}");
+        assert_eq!(texts(&a.core), texts(&b.core));
+    }
+}
+
 /// 저장본은 확정 상태로 만든다(나가 있는 내 편집은 빠진다). 그 바이트와 meta로 연 쪽은 확정 상태와 같고 그 뒤 변경을 받는다.
 #[test]
 fn a_snapshot_holds_the_confirmed_state_and_a_late_joiner_follows() {

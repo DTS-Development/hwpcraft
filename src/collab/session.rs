@@ -301,6 +301,7 @@ impl Session {
                     self.touched = true;
                     match apply_local(&mut self.st, core, &inv) {
                         Ok(_) => {
+                            forget_formats(&mut self.st, &ops);
                             self.notices.push(format!(
                                 "편집이 너무 커서({}KiB) 함께 쓸 수 없어 되돌렸습니다.",
                                 n / 1024
@@ -554,8 +555,11 @@ impl Session {
     fn drop_uncaptured(&mut self, core: &mut DocumentCore, why: &str) {
         self.touched = true;
         let mut scratch = Counter(SCRATCH_IDS);
-        let r = capture_step(&mut self.st, core, &mut scratch)
-            .and_then(|(_, inv)| apply_local(&mut self.st, core, &inv));
+        let r = capture_step(&mut self.st, core, &mut scratch).and_then(|(ops, inv)| {
+            apply_local(&mut self.st, core, &inv)?;
+            forget_formats(&mut self.st, &ops);
+            Ok(())
+        });
         match r {
             Ok(_) => self
                 .notices
@@ -814,6 +818,18 @@ pub fn id_table(live: &HwpDoc, snap: &mut DocumentCore) -> Result<(Vec<u64>, hid
         _ => {}
     }
     Ok((table, carried, warns))
+}
+
+/// 보내지 않고 되돌린 편집 `ops`가 새로 넣은 서식 내용(`k:`)을 상태에서 지운다. 되돌리기 op는 `k:`를 남기므로
+/// (보낸 편집은 남이 그 열쇠를 쓸 수 있다) 따로 지운다. 남기면 같은 서식을 다시 쓸 때 `k:`를 보내지 않는다.
+fn forget_formats(st: &mut HwpDoc, ops: &[HwpOp]) {
+    for op in ops {
+        if let HwpOp::Reg(r) = op {
+            if r.key.starts_with(super::formats::K_PREFIX) {
+                st.reg.0.remove(&r.key);
+            }
+        }
+    }
 }
 
 /// 서식 내용(`k:`)은 문서가 쓰지 않는 것도 남아 있을 수 있어 빼고 비교한다(내용이 이름이라 무해하다).
