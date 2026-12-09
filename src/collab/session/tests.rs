@@ -1437,6 +1437,8 @@ fn a_hostile_change_is_refused_without_a_panic() {
             assert_eq!(p.core.document.sections.len(), secs, "{name}/{who}");
         };
         refused(&mut a, "받은 쪽");
+        // 서버 사본을 기다리는 동안 저장은 busy(호스트가 다시 한다).
+        assert_eq!(a.s.snapshot(&a.core, false).err().as_deref(), Some(BUSY), "{name}");
         // b는 받지 않았다: 그 저장본으로 늦게 들어온 c도 같은 로그를 받으면 같다.
         let (bytes, meta, rev, _) = b.s.snapshot(&b.core, false).unwrap();
         let mut c = peer(DocumentCore::from_bytes(&bytes).unwrap(), rev, &meta, false);

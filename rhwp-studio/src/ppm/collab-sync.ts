@@ -411,7 +411,14 @@ export function createCollabSync(deps: CollabSyncDeps) {
       if (!engine) throw new Error('not-sync');
       if (composing) throw new Error('busy');
       flush();
-      const s = engine.snapshot();
+      let s: ReturnType<SyncEngine['snapshot']>;
+      try {
+        s = engine.snapshot();
+      } catch (e) {
+        // wasm은 문자열을 던진다. 서버 사본을 기다리는 중이면 `busy`로 넘겨 호스트가 다시 하게 한다.
+        if (e === 'busy') throw new Error('busy');
+        throw e;
+      }
       let meta: Record<string, unknown> = {};
       try { meta = s.meta ? JSON.parse(s.meta) : {}; } catch { meta = {}; }
       return { bytes: s.bytes, meta, rev: s.rev };

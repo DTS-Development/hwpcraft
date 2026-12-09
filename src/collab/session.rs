@@ -47,6 +47,9 @@ const HELD_MAX: usize = 10_000;
 /// 되돌리려고 잠깐 쓰는 id(서버 구간과 겹치지 않는 곳).
 const SCRATCH_IDS: u64 = 1 << 52;
 
+/// 지금은 저장본을 만들 수 없으니 잠시 뒤 다시 하라는 오류(호스트 `busy`와 같은 말).
+pub const BUSY: &str = "busy";
+
 /// 서버가 연결마다 준 id 구간들.
 #[derive(Clone, Debug, Default)]
 struct IdPool {
@@ -442,6 +445,10 @@ impl Session {
             .map_err(|e| format!("저장: {e}"))
         };
         let reopen = |b: &[u8]| DocumentCore::from_bytes(b).map_err(|e| format!("다시 열기: {e}"));
+        // 서버 사본을 기다리는 동안 문서는 받은 변경이 반쯤 반영됐을 수 있다: 저장하지 않고 다음에 다시 하게 한다.
+        if self.resyncing {
+            return Err(BUSY.into());
+        }
         let mut bytes = export(core)?;
         let mut snap = reopen(&bytes)?;
         if self.waiting {
