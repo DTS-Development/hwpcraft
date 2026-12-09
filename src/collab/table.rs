@@ -746,8 +746,23 @@ pub fn table_of(st: &HwpDoc, key: &str) -> Option<u64> {
         .and_then(|(k, _)| num(&k["rows:".len()..]))
 }
 
+/// 개체가 개체를 담는 깊이 상한. 실제 문서는 표 속 표·글상자 속 표가 몇 겹이면 끝난다. 받은 상태가
+/// 개체를 제 안에 담거나(고리) 끝없이 담으면 이 깊이에서 받지 않는다.
+pub const MAX_NEST: usize = 32;
+
 /// 표(속 표 포함)를 문서에 풀 때 필요한 서식 열쇠.
 pub fn table_keys(st: &HwpDoc, tid: u64, keys: &Keys, out: &mut BTreeSet<String>) {
+    table_keys_in(st, tid, keys, out, &mut BTreeSet::new());
+}
+
+/// 이미 들른 개체(`seen`)는 다시 들르지 않는다(고리·같은 개체 거듭 담기). 짓기는 [`Project`]가 막는다.
+fn table_keys_in(
+    st: &HwpDoc,
+    tid: u64,
+    keys: &Keys,
+    out: &mut BTreeSet<String>,
+    seen: &mut BTreeSet<u64>,
+) {
     let lay = Layout::of(st, tid);
     let mut ks = Vec::new();
     for &a in &lay.anchors {
@@ -755,7 +770,7 @@ pub fn table_keys(st: &HwpDoc, tid: u64, keys: &Keys, out: &mut BTreeSet<String>
         out.extend(used_keys(&story));
         story_bins(st, &story, out);
         for (id, kind) in obj_kinds(&story) {
-            obj_keys(st, id, &kind, keys, out);
+            obj_keys_in(st, id, &kind, keys, out, seen);
         }
         for name in CELL_PROPS {
             prop_keys(&lay.prop(st, a, name, keys), &mut ks);
@@ -771,15 +786,29 @@ pub fn table_keys(st: &HwpDoc, tid: u64, keys: &Keys, out: &mut BTreeSet<String>
 
 /// 개체 하나(표면 표 속까지, 그릇 글과 그 안 개체까지)를 문서에 풀 때 필요한 서식·그림 자료 열쇠.
 pub fn obj_keys(st: &HwpDoc, id: u64, kind: &str, keys: &Keys, out: &mut BTreeSet<String>) {
+    obj_keys_in(st, id, kind, keys, out, &mut BTreeSet::new());
+}
+
+fn obj_keys_in(
+    st: &HwpDoc,
+    id: u64,
+    kind: &str,
+    keys: &Keys,
+    out: &mut BTreeSet<String>,
+    seen: &mut BTreeSet<u64>,
+) {
+    if !seen.insert(id) {
+        return;
+    }
     if kind == "tbl" {
-        table_keys(st, id, keys, out);
+        table_keys_in(st, id, keys, out, seen);
     }
     let pre = format!("x:{id}:");
     for (_, d) in st.text.0.range(pre.clone()..).take_while(|(k, _)| k.starts_with(&pre)) {
         out.extend(used_keys(d));
         story_bins(st, d, out);
         for (cid, ck) in obj_kinds(d) {
-            obj_keys(st, cid, &ck, keys, out);
+            obj_keys_in(st, cid, &ck, keys, out, seen);
         }
     }
 }
@@ -808,6 +837,8 @@ pub struct Project<'a> {
     pub made: Vec<u64>,
     /// 받으며 새로 생긴 빈 그릇의 스토리 열쇠(새 캡션 등): 상태 글로 채운다.
     pub added: BTreeSet<String>,
+    /// 지금 짓고 있는 개체들(바깥부터). 제 안에 저를 담거나 [`MAX_NEST`]보다 깊으면 짓지 않는다.
+    pub building: Vec<u64>,
 }
 
 impl Project<'_> {
@@ -821,6 +852,19 @@ impl Project<'_> {
 
     /// 상태로 새 개체를 만든다(원격이 넣은 embed): 값·표 속에 더해 그릇 글도 상태로 채운다.
     pub fn make_obj(&mut self, id: u64, kind: &str) -> Result<(Control, Option<Vec<u8>>), String> {
+        if self.building.contains(&id) {
+            return Err(format!("개체 {id}가 제 안에 저를 담는다"));
+        }
+        if self.building.len() >= MAX_NEST {
+            return Err(format!("개체가 {MAX_NEST}겹보다 깊게 담겼다"));
+        }
+        self.building.push(id);
+        let r = self.make_obj_in(id, kind);
+        self.building.pop();
+        r
+    }
+
+    fn make_obj_in(&mut self, id: u64, kind: &str) -> Result<(Control, Option<Vec<u8>>), String> {
         let (mut c, data) = if kind == "tbl" {
             (Control::Table(Box::new(self.new_table(id)?)), None)
         } else {

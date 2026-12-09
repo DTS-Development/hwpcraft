@@ -2,6 +2,8 @@ use serde_json::{json, Value};
 
 use super::*;
 use crate::collab::object::tests::png;
+use crate::collab::table::MAX_NEST;
+use craft_collab_ot::text::Delta;
 
 /// 서버 순서 OT 서버 흉내: 받은 묶음을 차례로 적고, 참가자마다 아직 못 받은 항목을 `collab-apply`로 준다.
 struct Hub {
@@ -1203,3 +1205,166 @@ fn a_section_split_or_merge_is_refused_with_a_notice_and_no_divergence() {
         assert!(same_but_formats(&a.s.st, &b.s.st));
     }
 }
+
+/// 남이 보낸 것처럼 묶음 하나를 곧바로 준다(서버가 그대로 퍼뜨린 악성 변경 흉내).
+fn hostile(p: &mut Peer, ops: &[HwpOp]) -> Vec<Value> {
+    let rev = p.s.rev();
+    let m = json!({ "type": "hwpcraft:collab-apply", "changes": [{
+        "rev": rev + 1, "baseRev": rev, "own": false, "seq": 1, "data": { "ops": wire_out(ops) }
+    }] });
+    p.s.message(&mut p.core, &wire(&m), 0.0);
+    p.s.take_outbox()
+}
+
+/// 표 `tid`의 상태(행·열·칸·표 값·캡션)를 id `nid`로 베낀다. 행·열 id는 `off`만큼 옮긴다.
+fn copy_table(st: &mut HwpDoc, tid: u64, nid: u64, off: u64) {
+    let rows = st.seq_ids(&rows_key(tid));
+    let (tp, xp) = (format!("t:{tid}:"), inner_key(tid, ""));
+    let cell = |k: &str| -> Option<String> {
+        let rest = k.strip_prefix("c:")?;
+        let (rc, prop) = rest.split_once(':').map_or((rest, None), |(a, b)| (a, Some(b)));
+        let (r, c) = rc.split_once('.')?;
+        let (r, c) = (r.parse::<u64>().ok()?, c.parse::<u64>().ok()?);
+        rows.contains(&r)
+            .then(|| cell_key(r + off, c + off) + &prop.map(|p| format!(":{p}")).unwrap_or_default())
+    };
+    let re = |k: &str| -> Option<String> {
+        if let Some(n) = k.strip_prefix(&tp) {
+            return Some(format!("t:{nid}:{n}"));
+        }
+        if let Some(n) = k.strip_prefix(&xp) {
+            return Some(inner_key(nid, n));
+        }
+        cell(k)
+    };
+    let regs: Vec<(String, Value)> =
+        st.reg.0.iter().filter_map(|(k, v)| Some((re(k)?, v.clone()))).collect();
+    st.reg.0.extend(regs);
+    let texts: Vec<(String, Delta)> =
+        st.text.0.iter().filter_map(|(k, v)| Some((re(k)?, v.clone()))).collect();
+    st.text.0.extend(texts);
+    for (from, to) in [(rows_key(tid), rows_key(nid)), (cols_key(tid), cols_key(nid))] {
+        let mut s = st.seqs[&from].clone();
+        for e in &mut s.0 {
+            e.0 += off;
+        }
+        st.seqs.insert(to, s);
+    }
+}
+
+/// 표 embed op(본문에서)와 표 id.
+fn table_embed(st: &HwpDoc) -> (craft_collab_ot::text::Op, u64) {
+    let body = st.story(&body_key(st.seq_ids(SECS)[0]));
+    let op = body
+        .ops()
+        .iter()
+        .find(|op| matches!(op, craft_collab_ot::text::Op::Insert { ins: craft_collab_ot::text::Insert::Embed(v), .. } if v["k"] == "tbl"))
+        .unwrap()
+        .clone();
+    let craft_collab_ot::text::Op::Insert { ins: craft_collab_ot::text::Insert::Embed(v), .. } = &op else { unreachable!() };
+    let tid = v["o"].as_u64().unwrap();
+    (op, tid)
+}
+
+/// `d` 앞에 표 `id`의 embed를 넣는다.
+fn with_table(d: &Delta, embed: &craft_collab_ot::text::Op, id: u64) -> Delta {
+    let mut op = embed.clone();
+    if let craft_collab_ot::text::Op::Insert { ins: craft_collab_ot::text::Insert::Embed(v), .. } = &mut op {
+        v["o"] = json!(id);
+    }
+    let mut out = Delta::new();
+    out.push(op);
+    for o in d.ops() {
+        out.push(o.clone());
+    }
+    out
+}
+
+/// 표 `tid`의 첫 칸 열쇠.
+fn first_cell(st: &HwpDoc, tid: u64) -> String {
+    cell_key(st.seq_ids(&rows_key(tid))[0], st.seq_ids(&cols_key(tid))[0])
+}
+
+/// 받은 변경이 구역 수를 바꾸거나, 개체가 제 안에 저를 담거나, 너무 깊게 담으면 멈추지(panic) 않고
+/// 받지 않은 채 서버 사본을 청한다. 그 변경을 받지 않은 쪽 저장본으로 다시 열면 함께 계속 편집한다.
+/// 같은 로그를 저장본으로 늦게 들어와 다시 받는 쪽도 같다.
+#[test]
+fn a_hostile_change_is_refused_without_a_panic() {
+    type Evil = fn(&HwpDoc) -> HwpDoc;
+    let cases: [(&str, fn() -> DocumentCore, Evil, &str); 4] = [
+        ("구역 늘리기", doc, |st| {
+            let mut e = st.clone();
+            let sid = st.seq_ids(SECS)[0];
+            let first = e.seqs[SECS].0[0].1.clone();
+            e.seqs.get_mut(SECS).unwrap().0.push((999, first));
+            e.text.0.insert(body_key(999), st.story(&body_key(sid)));
+            e
+        }, "구역 수"),
+        ("구역 지우기", doc, |st| {
+            let mut e = st.clone();
+            e.seqs.get_mut(SECS).unwrap().0.clear();
+            e
+        }, "구역 수"),
+        ("제 안에 담기", crate::collab::table::tests::table_doc, |st| {
+            let mut e = st.clone();
+            let (embed, tid) = table_embed(st);
+            let key = first_cell(st, tid);
+            e.text.0.insert(key.clone(), with_table(&st.story(&key), &embed, tid));
+            e
+        }, "제 안에"),
+        ("너무 깊게", crate::collab::table::tests::table_doc, |st| {
+            let mut e = st.clone();
+            let (embed, tid) = table_embed(st);
+            let n = MAX_NEST as u64 + 8;
+            let id = |i: u64| 900_000_000 + i;
+            for i in 0..n {
+                copy_table(&mut e, tid, id(i), (i + 1) * 10_000_000);
+            }
+            for i in 0..n - 1 {
+                let key = first_cell(&e, id(i));
+                let d = with_table(&e.story(&key), &embed, id(i + 1));
+                e.text.0.insert(key, d);
+            }
+            let body = body_key(st.seq_ids(SECS)[0]);
+            let d = with_table(&e.story(&body), &embed, id(0));
+            e.text.0.insert(body, d);
+            e
+        }, "겹보다 깊게"),
+    ];
+    for (name, base, evil, why) in cases {
+        let (mut a, mut b) = (peer(base(), 0, &Value::Null, false), peer(base(), 0, &Value::Null, false));
+        let secs = a.core.document.sections.len();
+        let ops = state_diff(&a.s.st, &evil(&a.s.st));
+        assert!(!ops.is_empty(), "{name}");
+        let refused = |p: &mut Peer, who: &str| {
+            let out = hostile(p, &ops);
+            assert!(p.s.resyncing(), "{name}/{who}: 서버 사본을 청한다");
+            assert!(
+                out.iter().any(|m| m["type"] == "hwpcraft:collab-resync"
+                    && m["reason"].as_str().unwrap_or("").contains(why)),
+                "{name}/{who}: {out:?}"
+            );
+            assert_eq!(p.core.document.sections.len(), secs, "{name}/{who}");
+        };
+        refused(&mut a, "받은 쪽");
+        // b는 받지 않았다: 그 저장본으로 늦게 들어온 c도 같은 로그를 받으면 같다.
+        let (bytes, meta, rev, _) = b.s.snapshot(&b.core, false).unwrap();
+        let mut c = peer(DocumentCore::from_bytes(&bytes).unwrap(), rev, &meta, false);
+        refused(&mut c, "늦은 참여");
+        // 받지 않은 쪽 저장본으로 다시 열면 함께 계속한다.
+        let mut core = DocumentCore::from_bytes(&bytes).unwrap();
+        a.s.reset(&mut core, rev, Some(rev), &meta).unwrap();
+        a.core = core;
+        assert!(!a.s.resyncing(), "{name}");
+        lease(&mut a, 10_000);
+        lease(&mut b, 20_000);
+        let mut hub = Hub::new(2);
+        a.core.insert_text_native(0, 0, 0, "A").unwrap();
+        a.s.edited(&mut a.core, false, 0.0);
+        b.core.insert_text_native(0, 0, 0, "B").unwrap();
+        b.s.edited(&mut b.core, false, 0.0);
+        hub.settle(&mut [&mut a, &mut b]);
+        assert_eq!(texts(&a.core), texts(&b.core), "{name}");
+    }
+}
+

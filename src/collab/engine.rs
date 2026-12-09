@@ -10,6 +10,7 @@ use craft_collab_ot::text::{Delta, Insert, Op};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 
+use super::hidden::op_key;
 use super::formats::{ensure_key, intern, sync_styles, Keys, Tbl, STY_PREFIX};
 use super::object::{
     containers, ensure_bin, from_value, inner_key, inner_owner, keep_inner, obj_value, story_bins,
@@ -395,6 +396,10 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
     let mut notes = false;
     let mut secs = BTreeSet::new();
     for op in ops {
+        // 구역 목록은 잡을 때도 싣지 않는다(capture_step). 받은 것이 바꾸려 하면 문서와 어긋나니 받지 않는다.
+        if op_key(op) == SECS {
+            return Err("받은 변경이 구역 수를 바꾼다(아직 동시 편집에 싣지 못한다)".into());
+        }
         if let HwpOp::Reg(r) = op {
             if let Some(sid) = sec_of(&r.key) {
                 st.apply(op).map_err(|e| e.to_string())?;
@@ -420,6 +425,9 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
                 .map(|si| (si, t.key.clone())),
             _ => None,
         };
+        if body.as_ref().is_some_and(|(si, _)| *si >= core.document.sections.len()) {
+            return Err("받은 변경의 구역이 문서에 없다".into());
+        }
         let Some((si, key)) = body else {
             let key = match op {
                 HwpOp::Text(t) => &t.key,
@@ -489,6 +497,7 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
                     fresh: Vec::new(),
                     made: Vec::new(),
                     added: BTreeSet::new(),
+                    building: Vec::new(),
                 };
                 let mut err = None;
                 let r = reconcile(
@@ -806,6 +815,7 @@ fn sync_tables(
             fresh: Vec::new(),
             made: Vec::new(),
             added: BTreeSet::new(),
+            building: Vec::new(),
         };
         let secs = st.seq_ids(SECS);
         let mut walk = Walk {
@@ -820,7 +830,8 @@ fn sync_tables(
         };
         for (si, sec) in sections.iter_mut().enumerate() {
             walk.si = si;
-            let story = st.story(&body_key(secs[si]));
+            let sid = secs.get(si).ok_or("구역 수가 상태와 다르다")?;
+            let story = st.story(&body_key(*sid));
             walk.list(&mut sec.paragraphs, &story, &mut Vec::new(), None)?;
         }
     }
@@ -1006,7 +1017,11 @@ impl Walk<'_, '_> {
             return Ok(());
         }
         for (cell_idx, cell) in t.cells.iter_mut().enumerate() {
-            let key = cell_key(lay.rows[cell.row as usize], lay.cols[cell.col as usize]);
+            let (Some(&r), Some(&c)) = (lay.rows.get(cell.row as usize), lay.cols.get(cell.col as usize))
+            else {
+                return Err("표 칸이 상태 행·열 밖에 있다".into());
+            };
+            let key = cell_key(r, c);
             let story = cell_story(self.pj.st, &key, self.pj.keys);
             reflow |= self.list(&mut cell.paragraphs, &story, prefix, Some((ci, cell_idx)))?;
         }
