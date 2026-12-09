@@ -243,3 +243,26 @@ fn undo_never_deletes_format_keys() {
     assert_eq!(a.st.reg.0.len() - before, added, "열쇠는 남는다");
     exported_matches_state(&mut a, 0);
 }
+
+/// 남의 편집에 다 흡수되어 빈 단계는 건너뛰고 그 아래 단계를 되돌린다.
+#[test]
+fn undo_skips_an_empty_step() {
+    let mut a = Site::with(0, doc());
+    a.edit(|c| {
+        c.insert_text_native(0, 0, 0, "AA").unwrap();
+    });
+    a.hist.push(Vec::new(), false);
+    assert!(a.step_back(false), "빈 단계 아래 내 편집을 되돌린다");
+    assert_eq!(texts(&a.core), ["첫째 문단", "둘째 문단"]);
+    assert!(!a.hist.can_undo());
+}
+
+/// 되돌리기 단계는 상한까지만 쥐고 오래된 것부터 버린다.
+#[test]
+fn undo_keeps_at_most_max_steps() {
+    let mut h = super::History::default();
+    for _ in 0..super::MAX_STEPS + 50 {
+        h.push(Vec::new(), false);
+    }
+    assert_eq!(h.undo.len(), super::MAX_STEPS);
+}

@@ -11,6 +11,9 @@ use super::engine::{apply_local, capture};
 use super::state::{HwpDoc, HwpOp, IdGen, KeyedSeq};
 use crate::document_core::DocumentCore;
 
+/// 되돌리기 단계 상한(word·grid 편집기 기록과 비슷한 크기).
+const MAX_STEPS: usize = 200;
+
 /// 되돌리기·다시 하기 목록. 각 목록은 오래된 단계부터 최신까지, 최신 단계는 지금 상태에, 그 아래 단계는
 /// 윗 단계를 되돌린(다시 한) 뒤의 상태에 적용되는 모양이다.
 #[derive(Clone, Debug, Default)]
@@ -42,7 +45,13 @@ impl History {
             Some(top) if merge => {
                 top.splice(0..0, inverse);
             }
-            _ => self.undo.push(inverse),
+            _ => {
+                self.undo.push(inverse);
+                // 오래된 단계는 버린다: 받은 op마다 목록 전체를 옮기므로 길이가 곧 비용이다.
+                if self.undo.len() > MAX_STEPS {
+                    self.undo.remove(0);
+                }
+            }
         }
         self.redo.clear();
     }
@@ -63,10 +72,16 @@ impl History {
         core: &mut DocumentCore,
         ids: &mut dyn IdGen,
     ) -> Result<Option<Stepped>, String> {
-        let Some(inv) = self.undo.pop() else {
-            return Ok(None);
+        // 남의 편집에 다 흡수되어 빈 단계는 건너뛴다(누른 한 번이 아무 일 없이 지나가지 않게).
+        let inv = loop {
+            let Some(inv) = self.undo.pop() else {
+                return Ok(None);
+            };
+            let inv = drop_present(inv, st);
+            if !inv.is_empty() {
+                break inv;
+            }
         };
-        let inv = drop_present(inv, st);
         let back = apply_local(st, core, &inv)?;
         self.redo.push(back);
         Ok(Some(self.settle(inv, st, core, ids)?))
@@ -79,10 +94,15 @@ impl History {
         core: &mut DocumentCore,
         ids: &mut dyn IdGen,
     ) -> Result<Option<Stepped>, String> {
-        let Some(again) = self.redo.pop() else {
-            return Ok(None);
+        let again = loop {
+            let Some(again) = self.redo.pop() else {
+                return Ok(None);
+            };
+            let again = drop_present(again, st);
+            if !again.is_empty() {
+                break again;
+            }
         };
-        let again = drop_present(again, st);
         let back = apply_local(st, core, &again)?;
         self.undo.push(back);
         Ok(Some(self.settle(again, st, core, ids)?))
