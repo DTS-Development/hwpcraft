@@ -484,6 +484,7 @@ impl Session {
         let Some(changes) = m.get("changes").and_then(Value::as_array) else {
             return;
         };
+        let mut applied = false;
         for c in changes {
             let rev = c.get("rev").and_then(Value::as_u64);
             let ops = c.pointer("/data/ops").cloned().and_then(wire_in);
@@ -518,7 +519,11 @@ impl Session {
             }
             shift(&mut self.tracked, &r.local);
             self.hist.rebase(&r.local);
-            // 반영 뒤 저장본 맞춤: 모든 쪽이 같은 값을 낸다. 내 편집이 아니니 되돌리기 목록은 그 위로 옮긴다.
+            applied = true;
+        }
+        // 반영 뒤 저장본 맞춤은 묶음 끝에 한 번(문서 전체를 잡는다): 모든 쪽이 같은 값을 낸다. 내 편집이 아니니
+        // 되돌리기 목록은 그 위로 옮긴다.
+        if applied {
             if let Err(err) = self.settle(core) {
                 return self.resync(&err);
             }

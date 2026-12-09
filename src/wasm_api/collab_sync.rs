@@ -129,6 +129,8 @@ impl HwpSync {
             .s
             .reset(&mut doc.core, rev_of(rev)?, floor, &meta_of(meta)?)
             .map_err(|e| JsValue::from_str(&e))?;
+        // 다시 연 문서 위에 미확정 편집을 얹었다: 한 번은 문서 전체를 다시 짠다(전처럼).
+        doc.core.rebuild_derived_state();
         Ok(self.tick(doc, now, json!({ "lost": lost })))
     }
 
@@ -181,10 +183,9 @@ impl HwpSync {
     fn tick(&mut self, doc: &mut HwpDocument, now: f64, extra: Value) -> String {
         warn_all(self.s.take_warns());
         self.s.pump(now);
+        // 받은 변경·되돌리기는 apply_remote가 바뀐 문단·구역만 다시 흘리고 쪽을 나눈다(서식표가 바뀌면 스타일도
+        // 다시 푼다). 문서 전체를 다시 짜지 않는다.
         let changed = self.s.take_touched();
-        if changed {
-            doc.core.rebuild_derived_state();
-        }
         let mut t = json!({
             "out": self.s.take_outbox(),
             "notices": self.s.take_notices(),

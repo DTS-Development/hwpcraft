@@ -626,6 +626,16 @@ impl Wire {
                 again.is_empty() || (c >= first_late && again.iter().all(known)),
                 "seed {seed}: {c}번 문서가 상태와 다르다 {again:?}"
             );
+            // 받은 변경은 바뀐 곳만 다시 짠다(tick이 문서 전체를 다시 짜지 않는다): 전체를 다시 짠 것과 같게 그린다.
+            // 저장본으로 늦게 연 쪽은 파일에서 읽은 칸 줄 배치 때문에 표 높이가 다를 수 있어(알려진 편차) 뺀다.
+            if c < first_late {
+                let pages = |core: &DocumentCore| -> Vec<String> {
+                    (0..core.page_count()).map(|i| core.render_page_svg_native(i).unwrap()).collect()
+                };
+                let drawn = pages(&p.core);
+                p.core.rebuild_derived_state();
+                assert!(drawn == pages(&p.core), "seed {seed}: {c}번 바뀐 곳만 짠 화면이 전체를 다시 짠 화면과 다르다");
+            }
             let bytes = p.core.export_hwp_native().unwrap();
             let mut re = DocumentCore::from_bytes(&bytes).unwrap();
             let ops = capture(&mut p.s.st.clone(), &mut re, &mut Counter(SCRATCH_IDS)).unwrap();
