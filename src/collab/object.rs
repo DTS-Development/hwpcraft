@@ -392,4 +392,4 @@ pub fn capture_object(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -3,7 +3,7 @@
 //! 구역 본문 스토리(`s:<구역 id>`), 서식표(내용 열쇠 `k:`·스타일 `sty:`), 표 속(`table`), 표 밖 개체
 //! 값(`o:`)과 개체 안 문단 그릇 스토리(`x:<개체>:<그릇>`), 구역 정보(`sec:`)를 다룬다.
 
-use craft_collab_ot::core::Doc;
+use craft_collab_ot::core::{Doc, Invert};
 use craft_collab_ot::reg::RegOp;
 use craft_collab_ot::seq::SeqOp;
 use craft_collab_ot::text::{Delta, Insert, Op};
@@ -274,6 +274,15 @@ pub fn capture(
     core: &mut DocumentCore,
     ids: &mut dyn IdGen,
 ) -> Result<Vec<HwpOp>, String> {
+    capture_step(st, core, ids).map(|(ops, _)| ops)
+}
+
+/// [`capture`]와 같고, 뽑은 편집을 되돌리는 op 열(편집 직후 상태에 적용한다)도 함께 돌려준다.
+pub fn capture_step(
+    st: &mut HwpDoc,
+    core: &mut DocumentCore,
+    ids: &mut dyn IdGen,
+) -> Result<(Vec<HwpOp>, Vec<HwpOp>), String> {
     // 상태는 저장본과 같은 값을 싣는다: 저장할 때 키울 표 높이를 먼저 문서에 적는다.
     core.settle_stored_cell_frame_widths();
     core.settle_grown_table_heights();
@@ -315,10 +324,37 @@ pub fn capture(
         .collect();
     out.extend(inner);
     out.extend(texts);
+    let mut inverse = Vec::new();
     for op in &out {
+        inverse.splice(0..0, undoable(op.invert(st)));
         st.apply(op).map_err(|e| e.to_string())?;
     }
-    Ok(out)
+    Ok((out, inverse))
+}
+
+/// 서식 내용(`k:`)은 내용이 곧 이름이라 한 번 들어오면 남겨 둔다: 되돌려 지우면 그 사이 같은 내용을 쓴 남의
+/// 글이 없는 열쇠를 가리킨다.
+fn undoable(ops: Vec<HwpOp>) -> Vec<HwpOp> {
+    ops.into_iter()
+        .filter(|op| !matches!(op, HwpOp::Reg(r) if r.value.is_none() && r.key.starts_with(super::formats::K_PREFIX)))
+        .collect()
+}
+
+/// 되돌리기·다시 하기: 이미 op 모양인 내 편집(지금 상태에 적용되는 꼴)을 상태와 문서에 반영한다.
+/// 돌려주는 값: 이 편집을 되돌리는 op 열(반영 직후 상태에 적용한다).
+pub fn apply_local(
+    st: &mut HwpDoc,
+    core: &mut DocumentCore,
+    ops: &[HwpOp],
+) -> Result<Vec<HwpOp>, String> {
+    let mut probe = st.clone();
+    let mut inverse = Vec::new();
+    for op in ops {
+        inverse.splice(0..0, undoable(op.invert(&probe)));
+        probe.apply(op).map_err(|e| e.to_string())?;
+    }
+    apply_remote(st, core, ops)?;
+    Ok(inverse)
 }
 
 /// 구역 값 중 상태와 다른 것의 `sec:` set(과 그 값이 쓰는 서식 열쇠)을 `out`에 쌓는다.

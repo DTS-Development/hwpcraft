@@ -38,6 +38,7 @@ pub(crate) struct Site {
     pub(crate) core: DocumentCore,
     pub(crate) st: HwpDoc,
     pub(crate) sc: SyncClient<HwpOp>,
+    pub(crate) hist: crate::collab::history::History,
     ids: Counter,
     seen: usize,
 }
@@ -53,6 +54,7 @@ impl Site {
             core,
             st,
             sc: SyncClient::new(0, 0),
+            hist: Default::default(),
             ids: Counter(1_000_000 * (n + 1)),
             seen: 0,
         }
@@ -60,6 +62,32 @@ impl Site {
 
     pub(crate) fn capture(&mut self) -> Vec<HwpOp> {
         capture(&mut self.st, &mut self.core, &mut self.ids).unwrap()
+    }
+
+    /// 내 편집 한 단계: 뽑아 보낼 묶음에 쌓고 되돌리기 목록에 넣는다.
+    pub(crate) fn edit(&mut self, f: impl FnOnce(&mut DocumentCore)) {
+        f(&mut self.core);
+        let (ops, inv) = capture_step(&mut self.st, &mut self.core, &mut self.ids).unwrap();
+        if !ops.is_empty() {
+            self.hist.push(inv, false);
+            self.sc.local_edit(ops);
+        }
+    }
+
+    /// 되돌리기(`redo`면 다시 하기). 한 것이 있으면 참.
+    pub(crate) fn step_back(&mut self, redo: bool) -> bool {
+        let r = if redo {
+            self.hist.redo(&mut self.st, &mut self.core, &mut self.ids)
+        } else {
+            self.hist.undo(&mut self.st, &mut self.core, &mut self.ids)
+        };
+        match r.unwrap() {
+            Some(s) => {
+                self.sc.local_edit(s.ops);
+                true
+            }
+            None => false,
+        }
     }
 }
 
@@ -218,6 +246,7 @@ impl Server {
         let r = s.sc.receive(&e).unwrap();
         apply_remote(&mut s.st, &mut s.core, &r.local)
             .unwrap_or_else(|err| panic!("rev {} 반영: {err}", e.rev));
+        s.hist.rebase(&r.local);
         // 반영 뒤 문서는 상태와 같다. 다만 동시 구조 편집(행·열·합치기)이 만난 표는 저장본 모습으로
         // 맞출 것(넘친 높이, 다시 열 때 고칠 칸 폭)이 생길 수 있어, 그 맞춤만은 내 편집으로 보낸다.
         // 문서가 담지 못하는 누름틀 범위 속성, 동시에 만들어 겹친 필드 id·메모 번호도 같다.
@@ -234,6 +263,7 @@ impl Server {
             "반영 뒤 문서가 상태와 다르다: {again:?}"
         );
         if !again.is_empty() {
+            s.hist.rebase(&again);
             s.sc.local_edit(again);
         }
         s.seen += 1;
