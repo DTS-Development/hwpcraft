@@ -3590,7 +3590,7 @@ impl DocumentCore {
     }
 
     /// 원고지 격자가 바뀐 구역의 문단 줄을 새 칸 수로 다시 나누고 문단 세로 위치를 처음부터 잇는다.
-    fn refit_cell_grid(
+    pub(crate) fn refit_cell_grid(
         &mut self,
         section_idx: usize,
         grid_before: Option<crate::model::paragraph::CellGrid>,

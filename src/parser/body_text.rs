@@ -1052,7 +1052,7 @@ fn section_def_ctrl_data_index(child_records: &[Record], ctrl_level: u16) -> Opt
 /// ctrl_data: CTRL_HEADER의 ctrl_id 이후 데이터
 /// child_records: 자식 레코드 (CTRL_DATA, PAGE_DEF, FOOTNOTE_SHAPE, PAGE_BORDER_FILL, raw 중첩)
 /// ctrl_level: SectionDef CTRL_HEADER의 record level
-fn parse_section_def(ctrl_data: &[u8], child_records: &[Record], ctrl_level: u16) -> SectionDef {
+pub(crate) fn parse_section_def(ctrl_data: &[u8], child_records: &[Record], ctrl_level: u16) -> SectionDef {
     let mut sd = SectionDef::default();
     let mut r = ByteReader::new(ctrl_data);
 
@@ -1283,7 +1283,7 @@ fn master_page_apply_to(
 /// 단 정의 파싱 ('cold' 컨트롤)
 ///
 /// ctrl_data: CTRL_HEADER의 ctrl_id 이후 데이터
-fn parse_column_def_ctrl(ctrl_data: &[u8]) -> ColumnDef {
+pub(crate) fn parse_column_def_ctrl(ctrl_data: &[u8]) -> ColumnDef {
     let mut cd = ColumnDef::default();
     let mut r = ByteReader::new(ctrl_data);
 
@@ -1336,7 +1336,7 @@ fn parse_column_def_ctrl(ctrl_data: &[u8]) -> ColumnDef {
 /// 용지 설정 파싱 (HWPTAG_PAGE_DEF)
 ///
 /// 레이아웃: u32 × 9 (크기+여백) + u32 attr
-fn parse_page_def(data: &[u8]) -> PageDef {
+pub(crate) fn parse_page_def(data: &[u8]) -> PageDef {
     let mut pd = PageDef::default();
     let mut r = ByteReader::new(data);
 
@@ -1398,7 +1398,7 @@ fn parse_footnote_shape_record(data: &[u8]) -> FootnoteShape {
 }
 
 /// 쪽 테두리/배경 파싱 (HWPTAG_PAGE_BORDER_FILL)
-fn parse_page_border_fill(data: &[u8]) -> PageBorderFill {
+pub(crate) fn parse_page_border_fill(data: &[u8]) -> PageBorderFill {
     let mut pbf = PageBorderFill::default();
     let mut r = ByteReader::new(data);
 

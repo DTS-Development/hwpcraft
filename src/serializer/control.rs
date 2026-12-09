@@ -664,7 +664,7 @@ pub(crate) fn try_serialize_master_page<S: crate::storage::Storage>(
     super::body_text::try_serialize_paragraph_list(&master_page.paragraphs, level, records, storage)
 }
 
-fn serialize_page_def(pd: &PageDef) -> Vec<u8> {
+pub(crate) fn serialize_page_def(pd: &PageDef) -> Vec<u8> {
     plain_control_payload(ControlPayload::Page(pd))
 }
 
@@ -720,8 +720,18 @@ fn write_serialize_footnote_shape<W: std::io::Write>(
     Ok(())
 }
 
-fn serialize_page_border_fill(pbf: &PageBorderFill) -> Vec<u8> {
+pub(crate) fn serialize_page_border_fill(pbf: &PageBorderFill) -> Vec<u8> {
     plain_control_payload(ControlPayload::PageBorder(pbf))
+}
+
+/// 구역 정의 CTRL_HEADER 자료(컨트롤 id 뒤). 동시 편집이 구역 값을 저장본 바이트로 싣는다.
+pub(crate) fn section_def_payload(sd: &SectionDef) -> Vec<u8> {
+    plain_control_payload(ControlPayload::Section(sd))
+}
+
+/// 단 정의 CTRL_HEADER 자료(컨트롤 id 뒤).
+pub(crate) fn column_def_payload(cd: &ColumnDef) -> Vec<u8> {
+    plain_control_payload(ControlPayload::Column(cd))
 }
 
 fn write_serialize_page_border_fill<W: std::io::Write>(

@@ -11,5 +11,6 @@ pub mod formats;
 pub mod object;
 pub mod table;
 pub mod reconcile;
+pub mod section;
 pub mod state;
 pub mod story;

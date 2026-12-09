@@ -1,7 +1,7 @@
 //! 문서 <-> 동시 편집 상태: 처음 상태 만들기, 내 편집을 op로 뽑기(상태와 문서의 차분), 원격 op 반영.
 //!
 //! 구역 본문 스토리(`s:<구역 id>`), 서식표(내용 열쇠 `k:`·스타일 `sty:`), 표 속(`table`), 표 밖 개체
-//! 값(`o:`)과 개체 안 문단 그릇 스토리(`x:<개체>:<그릇>`)를 다룬다. 구역 정보는 다음 단계에서 붙인다.
+//! 값(`o:`)과 개체 안 문단 그릇 스토리(`x:<개체>:<그릇>`), 구역 정보(`sec:`)를 다룬다.
 
 use craft_collab_ot::core::Doc;
 use craft_collab_ot::reg::RegOp;
@@ -15,6 +15,7 @@ use super::object::{
     containers, ensure_bin, from_value, inner_key, inner_owner, keep_inner, obj_value, story_bins,
 };
 use super::reconcile::{reconcile, Changed};
+use super::section::{put_section, sec_of, sec_props, sec_reg, sec_refs, sec_values};
 use super::state::{text_op, HwpDoc, HwpOp, IdGen, KeyedSeq};
 use super::story::{obj_ids, obj_kinds, obj_order, paras_to_delta, K_CHAR, K_PARA};
 use super::table::{
@@ -96,6 +97,9 @@ pub fn open_state(core: &mut DocumentCore, ids: &mut dyn IdGen) -> Result<HwpDoc
         }
     }
     style_sets(&st, &keys, &mut sets)?;
+    for (sec, sid) in core.document.sections.iter().zip(st.seq_ids(SECS)) {
+        section_sets(&st, sec, sid, &keys, &mut sets)?;
+    }
     for (k, v) in sets {
         st.apply(&HwpOp::Reg(RegOp::set(k, v)))
             .map_err(|e| e.to_string())?;
@@ -303,6 +307,7 @@ pub fn capture(
             }
             texts.push(text_op(&key, change));
         }
+        section_sets(st, sec, sid, &keys, &mut sets)?;
     }
     let mut out: Vec<HwpOp> = sets
         .into_iter()
@@ -314,6 +319,29 @@ pub fn capture(
         st.apply(op).map_err(|e| e.to_string())?;
     }
     Ok(out)
+}
+
+/// 구역 값 중 상태와 다른 것의 `sec:` set(과 그 값이 쓰는 서식 열쇠)을 `out`에 쌓는다.
+fn section_sets(
+    st: &HwpDoc,
+    sec: &crate::model::document::Section,
+    sid: u64,
+    keys: &Keys,
+    out: &mut Vec<(String, Value)>,
+) -> Result<(), String> {
+    for (name, v) in sec_values(sec, keys) {
+        let k = sec_reg(sid, name);
+        if st.reg.0.get(&k) == Some(&v) {
+            continue;
+        }
+        let mut refs = Vec::new();
+        sec_refs(name, &v, &mut refs);
+        for r in refs {
+            ensure_key(&st.reg, keys, &r, out)?;
+        }
+        out.push((k, v));
+    }
+    Ok(())
 }
 
 /// 원격 op(이미 내 미확정 편집 뒤로 변환된 것)를 상태와 문서에 반영한다.
@@ -329,8 +357,14 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
     let mut inner = BTreeSet::new();
     let mut objs = BTreeSet::new();
     let mut notes = false;
+    let mut secs = BTreeSet::new();
     for op in ops {
         if let HwpOp::Reg(r) = op {
+            if let Some(sid) = sec_of(&r.key) {
+                st.apply(op).map_err(|e| e.to_string())?;
+                secs.insert(sid);
+                continue;
+            }
             if let Some(id) = r.key.strip_prefix("o:").and_then(|n| n.parse::<u64>().ok()) {
                 objs.insert(id);
             }
@@ -474,7 +508,9 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
         };
         sync_tables(st, core, &seen, &old_lay, &old_story)?;
     }
-    let shaped = !objs.is_empty() || ops.iter().any(|op| matches!(op, HwpOp::Text(_)));
+    let numbered = sync_sections(st, core, &secs)?;
+    let shaped =
+        numbered || !objs.is_empty() || ops.iter().any(|op| matches!(op, HwpOp::Text(_)));
     if shaped {
         separate_field_ids(core);
         // 자동 번호(캡션·쪽 번호 …)는 상태에 없다: 개체·글이 바뀌면 문서 차례로 다시 매긴다(편집 명령이
@@ -488,6 +524,66 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
         core.paginate_if_needed();
     }
     Ok(())
+}
+
+/// 바뀐 구역 레지스터를 문서 구역에 쓰고, 구역 설정 명령처럼 본문을 다시 접고 다시 짠다. 시작 번호가
+/// 바뀌었으면 참을 돌려준다(자동 번호를 다시 매긴다).
+fn sync_sections(st: &HwpDoc, core: &mut DocumentCore, sids: &BTreeSet<u64>) -> Result<bool, String> {
+    let order = st.seq_ids(SECS);
+    let (mut any, mut numbered) = (false, false);
+    for &sid in sids {
+        let Some(si) = order.iter().position(|&s| s == sid) else {
+            continue;
+        };
+        if si >= core.document.sections.len() {
+            continue;
+        }
+        let reg = |name: &str| st.reg.0.get(&sec_reg(sid, name)).cloned();
+        let mut need = Vec::new();
+        for name in sec_props() {
+            if let Some(v) = reg(name) {
+                sec_refs(name, &v, &mut need);
+            }
+        }
+        let missing: Vec<String> = {
+            let keys = Keys::new(&core.document);
+            need.into_iter().filter(|k| lacks(&keys, k)).collect()
+        };
+        for k in &missing {
+            intern_any(&mut core.document, &st.reg, k)?;
+        }
+        if !missing.is_empty() {
+            core.rebuild_resolved_styles();
+        }
+        let wrap = core.body_wrap_width(si);
+        let grid = core.document.sections[si].section_def.cell_grid();
+        let changed = {
+            let Document {
+                doc_info,
+                bin_data_content,
+                sections,
+                ..
+            } = &mut core.document;
+            let keys = Keys::of(doc_info, bin_data_content);
+            put_section(&mut sections[si], &reg, &keys)?
+        };
+        if changed.is_empty() {
+            continue;
+        }
+        any = true;
+        numbered |= changed.iter().any(|n| matches!(*n, "pn" | "pic" | "tbl" | "eq"));
+        // `set_section_def_native`·`set_page_def_native`와 같은 뒤처리.
+        core.refit_cell_grid(si, grid);
+        if core.body_wrap_width(si) != wrap {
+            core.reflow_body_paragraphs_in_section(si);
+        }
+    }
+    if any {
+        core.recompose_all_with_horizontal_shaping();
+        core.mark_all_sections_dirty();
+        core.paginate();
+    }
+    Ok(numbered)
 }
 
 /// 여러 쪽이 동시에 만든 누름틀·메모는 각자 `최댓값 + 1`로 필드 id와 메모 번호를 받아 겹칠 수 있다.

@@ -364,7 +364,23 @@ fn object_edit(core: &mut DocumentCore, rng: &mut Rng) {
     });
     let word = ["가", "x", " "][rng.below(3)];
     let at = |len: usize, rng: &mut Rng| 1 + rng.below(len.max(1));
-    let _ = match (rng.below(14), target) {
+    let _ = match (rng.below(16), target) {
+        // 구역: 여백 하나, 구역 정의 값(감추기·시작 쪽 번호), 쪽 테두리/배경, 단.
+        (14, _) => {
+            let m = ["marginLeft", "marginTop", "marginRight", "marginGutter"][rng.below(4)];
+            core.set_page_def_native(0, &format!(r#"{{"{m}":{}}}"#, 3000 + n * 5))
+        }
+        (15, _) => match rng.below(3) {
+            0 => core.set_section_def_native(
+                0,
+                &format!(r#"{{"hideHeader":{},"pageNum":{}}}"#, n % 2 == 0, n % 7),
+            ),
+            1 => core.set_page_border_fill_native(
+                0,
+                &format!(r##"{{"borderTop":{{"type":1,"width":{},"color":"#00{:02x}00"}},"spacingTop":{n}}}"##, n % 5, n % 256),
+            ),
+            _ => core.set_column_def_native(0, 1 + rng.below(3) as u16, 0, true, n as i16),
+        },
         (11, _) if note.is_some() => {
             let (pi, ci, len) = note.unwrap();
             let off = at(len, rng);
