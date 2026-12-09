@@ -796,8 +796,20 @@ pub fn id_table(live: &HwpDoc, snap: &mut DocumentCore) -> Result<(Vec<u64>, hid
     let mut probe = again;
     match m.get("hidden").map(|h| hidden::overlay(&mut probe, &keys, h)) {
         Some(Err(e)) => warns.push(format!("숨은 자료를 다시 얹지 못한다: {e}")),
-        _ if carried.skipped.is_empty() && carried.lost_bins.is_empty() && !same_but_formats(&probe, live) => {
-            warns.push("저장본과 숨은 자료로 확정 상태를 만들지 못했다".into())
+        // 서식 내용(`k:`)도 확정 상태 것은 다 있어야 한다: 늦게 온 쪽이 숨은 글의 서식을 찾지 못하면 갈라진다.
+        // 저장본 서식표에만 있는 것(쓰지 않는 남은 서식)은 더 있어도 된다(내용이 이름이라 무해하다).
+        _ if carried.skipped.is_empty() && carried.lost_bins.is_empty() => {
+            let lacking: Vec<&str> = live
+                .reg
+                .0
+                .iter()
+                .filter(|(k, v)| k.starts_with(super::formats::K_PREFIX) && probe.reg.0.get(*k) != Some(*v))
+                .map(|(k, _)| k.as_str())
+                .take(5)
+                .collect();
+            if !same_but_formats(&probe, live) || !lacking.is_empty() {
+                warns.push(format!("저장본과 숨은 자료로 확정 상태를 만들지 못했다: {}", lacking.join(", ")))
+            }
         }
         _ => {}
     }

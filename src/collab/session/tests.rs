@@ -1368,3 +1368,31 @@ fn a_hostile_change_is_refused_without_a_panic() {
     }
 }
 
+/// 지운 행에만 쓰인 새 글자 모양은 저장본 서식표에 없다. 그 모양을 한 번도 문서에 넣지 않은 쪽(행을 지운 쪽)이
+/// 저장해도 숨은 자료가 `k:`를 실어, 늦게 온 쪽이 행 되돌리기를 받을 때 서식을 찾는다.
+#[test]
+fn a_format_only_in_a_deleted_row_travels_with_the_snapshot() {
+    let (mut w, mut peers) = group(2, crate::collab::table::tests::table_doc);
+    let (pi, ci, ..) = table_of(&peers[0].core);
+    act(&mut w, 0, &mut peers[0], |d| {
+        d.apply_char_format_in_cell_native(0, pi, ci, 3, 0, 0, 2, r#"{"bold":true,"italic":true}"#)
+            .unwrap();
+    });
+    act(&mut w, 1, &mut peers[1], |d| {
+        d.delete_table_row_native(0, pi, ci, 1).unwrap();
+    });
+    sync(&mut w, &mut peers, 2);
+    let (bytes, meta, rev, warns) = peers[1].s.snapshot(&peers[1].core, false).unwrap();
+    assert!(warns.is_empty(), "{warns:?}");
+    let meta = wire(&meta);
+    let mut core = DocumentCore::from_bytes(&bytes).unwrap();
+    let s = Session::start(&mut core, rev, Some(0), &meta, false).unwrap();
+    let mut late = Peer { core, s };
+    assert!(late.s.take_warns().is_empty());
+    assert_eq!(late.s.st.canon(), peers[1].s.confirmed.canon(), "연 상태 = 확정 상태(서식까지)");
+    peers.push(late);
+    w.seen.push(rev as usize);
+    undo_now(&mut w, 1, &mut peers[1], false);
+    sync(&mut w, &mut peers, 2);
+    assert_eq!(table_of(&peers[2].core).2, 2);
+}

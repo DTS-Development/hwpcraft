@@ -19,7 +19,7 @@ use craft_collab_ot::core::Doc;
 use serde_json::{json, Value};
 
 use super::engine::{body_key, SECS};
-use super::formats::{Keys, K_PREFIX};
+use super::formats::{format_key_of, Keys, K_PREFIX};
 use super::object::{bin_reg, bin_value, inner_key, inner_owner};
 use super::session::{state_diff, wire_in, wire_out};
 use super::state::{HwpDoc, HwpOp};
@@ -59,6 +59,10 @@ pub fn collect(again: &HwpDoc, live: &HwpDoc, keys: &Keys) -> Carried {
     for op in state_diff(again, live) {
         let k = op_key(&op);
         if k.starts_with(K_PREFIX) {
+            // 서식 내용은 저장본 서식표에 없는 것(숨은 글만 쓰는 것)만 싣는다. 같은 열쇠는 같은 값이다.
+            if !again.reg.0.contains_key(k) && matches!(op, HwpOp::Reg(_)) {
+                c.ops.push(op);
+            }
             continue;
         }
         if let Some(hash) = k.strip_prefix("bin:") {
@@ -144,7 +148,15 @@ pub fn overlay(st: &mut HwpDoc, keys: &Keys, hidden: &Value) -> Result<Laid, Str
         next.apply(op).map_err(|e| format!("hidden op {}: {e}", op_key(op)))?;
     }
     let reach = Reach::of(st);
-    if let Some(op) = ops.iter().find(|op| !carry(op_key(op), st, &next, &reach)) {
+    // 서식 내용은 저장본에 없는 열쇠만 더한다(있는 서식은 바꾸지 않는다).
+    let kept = |op: &HwpOp| {
+        let k = op_key(op);
+        match k.strip_prefix(K_PREFIX) {
+            Some(_) => !st.reg.0.contains_key(k),
+            None => carry(k, st, &next, &reach),
+        }
+    };
+    if let Some(op) = ops.iter().find(|op| !kept(op)) {
         return Err(format!("hidden이 보이는 자료를 바꾼다: {}", op_key(op)));
     }
     if Reach::of(&next).objs != reach.objs {
@@ -222,6 +234,10 @@ fn key_form(op: &HwpOp) -> bool {
     match op {
         HwpOp::Reg(r) => {
             let k = r.key.as_str();
+            if let Some(key) = k.strip_prefix(K_PREFIX) {
+                // 서식 열쇠는 값의 해시다: 값과 맞지 않는 열쇠는 받지 않는다.
+                return r.value.as_ref().is_some_and(|v| format_key_of(key, v));
+            }
             k.strip_prefix("o:").is_some_and(num)
                 || k.strip_prefix("t:").and_then(|r| r.split_once(':')).is_some_and(|(t, n)| num(t) && name(n))
                 || k.strip_prefix("c:").and_then(|r| r.split_once(':')).is_some_and(|(c, n)| cell(c) && name(n))

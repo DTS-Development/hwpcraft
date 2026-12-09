@@ -83,6 +83,11 @@ fn tbl_of(key: &str, slot: usize) -> Option<Tbl> {
     })
 }
 
+/// `key`(`<종류>.<해시>`)가 값 `v`의 서식 열쇠인가(받은 서식 내용 검사).
+pub fn format_key_of(key: &str, v: &Value) -> bool {
+    key.split_once('.').is_some_and(|(kind, _)| hash_key(kind, v) == key)
+}
+
 fn hash_key(prefix: &str, v: &Value) -> String {
     let h = blake3::hash(v.to_string().as_bytes()).to_hex();
     format!("{prefix}.{}", &h[..32])
