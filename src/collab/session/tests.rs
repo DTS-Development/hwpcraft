@@ -987,6 +987,51 @@ fn my_cell_edit_vs_their_row_delete_then_my_undo() {
     }
 }
 
+/// 내가 넣은 그림을 남이 지우고, 나는 넣기를 되돌리고(흡수됨), 남은 지우기를 되돌린다: 그림이 값과 함께
+/// 돌아온다. 전에는 내 되돌림이 개체 값(`o:`)·그림 자료(`bin:`)까지 지워 "개체 N의 값이 상태에 없다"로 resync했다
+/// (혼합 퍼즈 seed 8·13·22).
+#[test]
+fn their_undo_brings_back_a_picture_i_undid() {
+    for together in [false, true] {
+        let (mut w, mut peers) = group(2, doc);
+        act(&mut w, 0, &mut peers[0], |d| {
+            d.insert_picture_native(0, 0, 0, &[], &png(7), 2000, 1500, 2, 2, "png", "", None, None).unwrap();
+        });
+        sync(&mut w, &mut peers, 2);
+        assert_eq!(pictures(&peers[1].core), 1);
+        let (pi, ci) = peers[1].core.document.sections[0]
+            .paragraphs
+            .iter()
+            .enumerate()
+            .find_map(|(pi, p)| {
+                p.controls
+                    .iter()
+                    .position(|c| matches!(c, crate::model::control::Control::Picture(_)))
+                    .map(|ci| (pi, ci))
+            })
+            .unwrap();
+        act(&mut w, 1, &mut peers[1], |d| {
+            d.delete_control_native(0, pi, ci).unwrap();
+        });
+        if together {
+            // 지우기를 받기 전에 되돌린다: 둘이 같은 그림을 함께 지운 꼴.
+            undo_now(&mut w, 0, &mut peers[0], false);
+            sync(&mut w, &mut peers, 2);
+        } else {
+            sync(&mut w, &mut peers, 2);
+            // 내 넣기는 남의 지우기에 다 흡수됐다: 되돌릴 것이 없다(빈 단계는 건너뛴다).
+            let a = &mut peers[0];
+            assert!(!a.s.undo(&mut a.core, false));
+            healthy(&mut peers[0], 0, "흡수된 되돌리기");
+            w.collect(0, &mut peers[0], false);
+        }
+        undo_now(&mut w, 1, &mut peers[1], false);
+        sync(&mut w, &mut peers, 2);
+        assert_eq!(pictures(&peers[0].core), 1, "together {together}");
+        assert_eq!(pictures(&peers[1].core), 1, "together {together}");
+    }
+}
+
 #[test]
 fn my_object_edit_vs_their_delete_then_my_undo() {
     let (mut w, mut peers) = group(3, crate::collab::object::tests::object_doc);
@@ -1034,51 +1079,6 @@ fn my_object_edit_vs_their_delete_then_my_undo() {
     undo_now(&mut w, 1, &mut peers[1], false);
     sync(&mut w, &mut peers, 3);
     assert_eq!(pictures(&peers[0].core), pictures(&crate::collab::object::tests::object_doc()));
-}
-
-/// 내가 넣은 그림을 남이 지우고, 나는 넣기를 되돌리고(흡수됨), 남은 지우기를 되돌린다: 그림이 값과 함께
-/// 돌아온다. 전에는 내 되돌림이 개체 값(`o:`)·그림 자료(`bin:`)까지 지워 "개체 N의 값이 상태에 없다"로 resync했다
-/// (혼합 퍼즈 seed 8·13·22).
-#[test]
-fn their_undo_brings_back_a_picture_i_undid() {
-    for together in [false, true] {
-        let (mut w, mut peers) = group(2, doc);
-        act(&mut w, 0, &mut peers[0], |d| {
-            d.insert_picture_native(0, 0, 0, &[], &png(7), 2000, 1500, 2, 2, "png", "", None, None).unwrap();
-        });
-        sync(&mut w, &mut peers, 2);
-        assert_eq!(pictures(&peers[1].core), 1);
-        let (pi, ci) = peers[1].core.document.sections[0]
-            .paragraphs
-            .iter()
-            .enumerate()
-            .find_map(|(pi, p)| {
-                p.controls
-                    .iter()
-                    .position(|c| matches!(c, crate::model::control::Control::Picture(_)))
-                    .map(|ci| (pi, ci))
-            })
-            .unwrap();
-        act(&mut w, 1, &mut peers[1], |d| {
-            d.delete_control_native(0, pi, ci).unwrap();
-        });
-        if together {
-            // 지우기를 받기 전에 되돌린다: 둘이 같은 그림을 함께 지운 꼴.
-            undo_now(&mut w, 0, &mut peers[0], false);
-            sync(&mut w, &mut peers, 2);
-        } else {
-            sync(&mut w, &mut peers, 2);
-            // 내 넣기는 남의 지우기에 다 흡수됐다: 되돌릴 것이 없다(빈 단계는 건너뛴다).
-            let a = &mut peers[0];
-            assert!(!a.s.undo(&mut a.core, false));
-            healthy(&mut peers[0], 0, "흡수된 되돌리기");
-            w.collect(0, &mut peers[0], false);
-        }
-        undo_now(&mut w, 1, &mut peers[1], false);
-        sync(&mut w, &mut peers, 2);
-        assert_eq!(pictures(&peers[0].core), 1, "together {together}");
-        assert_eq!(pictures(&peers[1].core), 1, "together {together}");
-    }
 }
 
 #[test]
@@ -1647,4 +1647,74 @@ fn a_format_only_in_a_deleted_row_travels_with_the_snapshot() {
     undo_now(&mut w, 1, &mut peers[1], false);
     sync(&mut w, &mut peers, 2);
     assert_eq!(table_of(&peers[2].core).2, 2);
+}
+
+/// 큰 문서에서 키 하나(잡기·보내기)와 받은 변경 하나(반영·맞춤)에 드는 시간. 숫자는 메모(sim-impl-hwp.md)에 적는다.
+/// `cargo test --release -p rhwp --lib big_document_timing -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn big_document_timing() {
+    use std::time::Instant;
+    let (paras, tables, pics) = (3000usize, 30usize, 40usize);
+    let build = || {
+        let mut core = DocumentCore::new_empty();
+        core.create_blank_document_native().unwrap();
+        core.begin_batch_native().unwrap();
+        let line = "가나다라마바사아자차카타파하 동시 편집 성능을 재는 긴 문단입니다. ".repeat(3);
+        for i in 0..paras {
+            core.insert_text_native(0, i, 0, &line).unwrap();
+            core.split_paragraph_native(0, i, line.chars().count(), None).unwrap();
+        }
+        for k in 0..tables {
+            core.create_table_native(0, 10 + k * 90, 0, 3, 3).unwrap();
+        }
+        let mut seed = 11u32;
+        for k in 0..pics {
+            let img = image::RgbImage::from_fn(160, 160, |_, _| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let b = seed.to_le_bytes();
+                image::Rgb([b[1], b[2], b[3]])
+            });
+            let mut out = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+            core.insert_picture_native(0, 50 + k * 70, 0, &[], &out.into_inner(), 3000, 2000, 160, 160, "png", "그림", None, None)
+                .unwrap();
+        }
+        core.end_batch_native().unwrap();
+        // 저장본으로 연 문서처럼(그림은 지연 바이트).
+        DocumentCore::from_bytes(&core.export_hwp_native().unwrap()).unwrap()
+    };
+    let t = Instant::now();
+    let base = build();
+    let bytes = base.export_hwp_native().unwrap();
+    eprintln!("문서: {}쪽, {}KiB, 만들기 {:?}", base.page_count(), bytes.len() / 1024, t.elapsed());
+    let t = Instant::now();
+    let mut a = peer(DocumentCore::from_bytes(&bytes).unwrap(), 0, &Value::Null, false);
+    eprintln!("세션 시작: {:?}", t.elapsed());
+    let mut b = peer(DocumentCore::from_bytes(&bytes).unwrap(), 0, &Value::Null, false);
+    lease(&mut a, 10_000);
+    lease(&mut b, 20_000);
+    let mut hub = Hub::new(2);
+    let (mut typed, mut keys, mut applies) = (Vec::new(), Vec::new(), Vec::new());
+    for i in 0..7 {
+        // 편집기 자체(글 넣기·다시 흘리기)와 동시 편집 잡기를 따로 잰다.
+        let t = Instant::now();
+        a.core.insert_text_native(0, 1500, i, "가").unwrap();
+        typed.push(t.elapsed());
+        let t = Instant::now();
+        assert_eq!(a.s.edited(&mut a.core, true, 0.0), Edited::Sent);
+        keys.push(t.elapsed());
+        hub.collect(0, &mut a);
+        let t = Instant::now();
+        hub.deliver(1, &mut b);
+        applies.push(t.elapsed());
+        assert!(!b.s.resyncing());
+        hub.deliver(0, &mut a);
+    }
+    typed.sort();
+    keys.sort();
+    applies.sort();
+    eprintln!("편집기 글 넣기: 가운데 {:?} (최소 {:?}, 최대 {:?})", typed[3], typed[0], typed[6]);
+    eprintln!("키 하나 잡기: 가운데 {:?} (최소 {:?}, 최대 {:?})", keys[3], keys[0], keys[6]);
+    eprintln!("받은 변경 하나: 가운데 {:?} (최소 {:?}, 최대 {:?})", applies[3], applies[0], applies[6]);
 }
