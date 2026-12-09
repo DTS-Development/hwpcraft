@@ -979,6 +979,51 @@ fn my_object_edit_vs_their_delete_then_my_undo() {
     assert_eq!(pictures(&peers[0].core), pictures(&crate::collab::object::tests::object_doc()));
 }
 
+/// 내가 넣은 그림을 남이 지우고, 나는 넣기를 되돌리고(흡수됨), 남은 지우기를 되돌린다: 그림이 값과 함께
+/// 돌아온다. 전에는 내 되돌림이 개체 값(`o:`)·그림 자료(`bin:`)까지 지워 "개체 N의 값이 상태에 없다"로 resync했다
+/// (혼합 퍼즈 seed 8·13·22).
+#[test]
+fn their_undo_brings_back_a_picture_i_undid() {
+    for together in [false, true] {
+        let (mut w, mut peers) = group(2, doc);
+        act(&mut w, 0, &mut peers[0], |d| {
+            d.insert_picture_native(0, 0, 0, &[], &png(7), 2000, 1500, 2, 2, "png", "", None, None).unwrap();
+        });
+        sync(&mut w, &mut peers, 2);
+        assert_eq!(pictures(&peers[1].core), 1);
+        let (pi, ci) = peers[1].core.document.sections[0]
+            .paragraphs
+            .iter()
+            .enumerate()
+            .find_map(|(pi, p)| {
+                p.controls
+                    .iter()
+                    .position(|c| matches!(c, crate::model::control::Control::Picture(_)))
+                    .map(|ci| (pi, ci))
+            })
+            .unwrap();
+        act(&mut w, 1, &mut peers[1], |d| {
+            d.delete_control_native(0, pi, ci).unwrap();
+        });
+        if together {
+            // 지우기를 받기 전에 되돌린다: 둘이 같은 그림을 함께 지운 꼴.
+            undo_now(&mut w, 0, &mut peers[0], false);
+            sync(&mut w, &mut peers, 2);
+        } else {
+            sync(&mut w, &mut peers, 2);
+            // 내 넣기는 남의 지우기에 다 흡수됐다: 되돌릴 것이 없다(빈 단계는 건너뛴다).
+            let a = &mut peers[0];
+            assert!(!a.s.undo(&mut a.core, false));
+            healthy(&mut peers[0], 0, "흡수된 되돌리기");
+            w.collect(0, &mut peers[0], false);
+        }
+        undo_now(&mut w, 1, &mut peers[1], false);
+        sync(&mut w, &mut peers, 2);
+        assert_eq!(pictures(&peers[0].core), 1, "together {together}");
+        assert_eq!(pictures(&peers[1].core), 1, "together {together}");
+    }
+}
+
 #[test]
 fn two_delete_the_same_row_and_both_undo() {
     for apart in [true, false] {

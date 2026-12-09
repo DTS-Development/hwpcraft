@@ -18,7 +18,7 @@ use craft_collab_ot::seq::SeqOp;
 use serde_json::{json, Value};
 
 use super::cursor::{shift, Pos};
-use super::engine::{apply_local, apply_remote, body_key, capture, capture_step, open_state, SECS};
+use super::engine::{apply_local, apply_remote, body_key, capture, capture_step, kept_key, open_state, SECS};
 use super::formats::Keys;
 use super::hidden;
 use super::history::History;
@@ -304,7 +304,7 @@ impl Session {
                     self.touched = true;
                     match apply_local(&mut self.st, core, &inv) {
                         Ok(_) => {
-                            forget_formats(&mut self.st, &ops);
+                            forget_new(&mut self.st, &ops, &inv);
                             self.notices.push(format!(
                                 "편집이 너무 커서({}KiB) 함께 쓸 수 없어 되돌렸습니다.",
                                 n / 1024
@@ -569,7 +569,7 @@ impl Session {
         let mut scratch = Counter(SCRATCH_IDS);
         let r = capture_step(&mut self.st, core, &mut scratch).and_then(|(ops, inv)| {
             apply_local(&mut self.st, core, &inv)?;
-            forget_formats(&mut self.st, &ops);
+            forget_new(&mut self.st, &ops, &inv);
             Ok(())
         });
         match r {
@@ -838,12 +838,21 @@ pub fn id_table(live: &HwpDoc, snap: &mut DocumentCore) -> Result<(Vec<u64>, hid
     Ok((table, carried, warns))
 }
 
-/// 보내지 않고 되돌린 편집 `ops`가 새로 넣은 서식 내용(`k:`)을 상태에서 지운다. 되돌리기 op는 `k:`를 남기므로
-/// (보낸 편집은 남이 그 열쇠를 쓸 수 있다) 따로 지운다. 남기면 같은 서식을 다시 쓸 때 `k:`를 보내지 않는다.
-fn forget_formats(st: &mut HwpDoc, ops: &[HwpOp]) {
+/// 보내지 않고 되돌린 편집 `ops`가 새로 넣은 남겨 두는 값(`k:`·`bin:`·`o:`, [`kept_key`])을 상태에서 지운다.
+/// 되돌림 `inv`는 그 지우기를 빼므로(보낸 편집은 남이 그 값을 쓸 수 있다) 따로 지운다. 새로 넣은 것 = `ops`가
+/// 정했고 `inv`에 그 열쇠가 없다(있던 값을 바꿨으면 `inv`가 옛 값으로 되돌린다). 남기면 상태가 확정 상태와
+/// 어긋나고, 같은 서식을 다시 쓸 때 `k:`를 보내지 않는다.
+fn forget_new(st: &mut HwpDoc, ops: &[HwpOp], inv: &[HwpOp]) {
+    let restored: std::collections::HashSet<&str> = inv
+        .iter()
+        .filter_map(|op| match op {
+            HwpOp::Reg(r) => Some(r.key.as_str()),
+            _ => None,
+        })
+        .collect();
     for op in ops {
         if let HwpOp::Reg(r) = op {
-            if r.key.starts_with(super::formats::K_PREFIX) {
+            if r.value.is_some() && kept_key(&r.key) && !restored.contains(r.key.as_str()) {
                 st.reg.0.remove(&r.key);
             }
         }

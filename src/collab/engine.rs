@@ -333,11 +333,16 @@ pub fn capture_step(
     Ok((out, inverse))
 }
 
-/// 서식 내용(`k:`)은 내용이 곧 이름이라 한 번 들어오면 남겨 둔다: 되돌려 지우면 그 사이 같은 내용을 쓴 남의
-/// 글이 없는 열쇠를 가리킨다.
+/// 한 번 들어오면 남겨 두는 값: 서식 내용(`k:`)·그림 자료(`bin:`)는 내용이 곧 이름이라 되돌려 지우면 그 사이 같은
+/// 내용을 쓴 남의 글이 없는 열쇠를 가리킨다. 개체 값(`o:`)은 내가 넣은 개체를 남이 지웠다가 되돌려 다시 넣을 수
+/// 있다(내 넣기 되돌림이 값을 지우면 그 embed가 값 없이 돌아온다). 지운 개체의 값처럼 숨은 자료로 남는다.
+pub(crate) fn kept_key(key: &str) -> bool {
+    key.starts_with(super::formats::K_PREFIX) || key.starts_with("bin:") || key.starts_with("o:")
+}
+
 fn undoable(ops: Vec<HwpOp>) -> Vec<HwpOp> {
     ops.into_iter()
-        .filter(|op| !matches!(op, HwpOp::Reg(r) if r.value.is_none() && r.key.starts_with(super::formats::K_PREFIX)))
+        .filter(|op| !matches!(op, HwpOp::Reg(r) if r.value.is_none() && kept_key(&r.key)))
         .collect()
 }
 
