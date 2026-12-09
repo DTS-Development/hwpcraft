@@ -491,10 +491,91 @@ pub fn paras_to_delta(
 ) -> Delta {
     let mut d = Delta::new();
     for (pi, p) in paras.iter().enumerate() {
-        let atoms = para_atoms(p, fmt, &mut |ci, c| obj_id(pi, ci, c));
-        atoms_to_delta(&atoms, &mut d);
+        if p.field_ranges.is_empty() {
+            para_delta(p, fmt, &mut |ci, c| obj_id(pi, ci, c), &mut d);
+        } else {
+            let atoms = para_atoms(p, fmt, &mut |ci, c| obj_id(pi, ci, c));
+            atoms_to_delta(&atoms, &mut d);
+        }
+    }
+    #[cfg(debug_assertions)]
+    {
+        // 빠른 길이 원자 길과 같은 Delta를 내는지 본다(id는 0으로 견준다).
+        let slow = |paras: &[Paragraph]| {
+            let mut d = Delta::new();
+            for p in paras {
+                atoms_to_delta(&para_atoms(p, fmt, &mut |_, _| 0), &mut d);
+            }
+            d
+        };
+        let mut fast = Delta::new();
+        for p in paras {
+            if p.field_ranges.is_empty() {
+                para_delta(p, fmt, &mut |_, _| 0, &mut fast);
+            } else {
+                atoms_to_delta(&para_atoms(p, fmt, &mut |_, _| 0), &mut fast);
+            }
+        }
+        debug_assert_eq!(fast, slow(paras), "빠른 문단 변환이 원자 변환과 다르다");
     }
     d
+}
+
+/// 누름틀 범위가 없는 문단을 원자 없이 바로 Delta로(키마다 문서 전체를 바꾸므로 글자마다 속성을 짓지 않는다).
+/// `atoms_to_delta(para_atoms(..))`와 같은 Delta를 낸다: 개체는 그 위치의 글자 앞, 같은 속성의 이웃 글자는
+/// `Delta::push`가 한 삽입으로 합친다.
+fn para_delta(
+    p: &Paragraph,
+    fmt: &dyn Formats,
+    obj_id: &mut dyn FnMut(usize, &Control) -> u64,
+    d: &mut Delta,
+) {
+    let n = p.text.chars().count();
+    let objs = obj_places(p, n);
+    let mut oi = 0;
+    let mut run = String::new();
+    let mut run_cs: Option<u32> = None;
+    let mut run_attrs: Option<Attrs> = None;
+    let flush = |d: &mut Delta, run: &mut String, attrs: &Option<Attrs>| {
+        if !run.is_empty() {
+            d.push(Op::Insert {
+                ins: Insert::Text(std::mem::take(run)),
+                attrs: attrs.clone(),
+            });
+        }
+    };
+    let mut put_obj = |d: &mut Delta, ci: usize| {
+        let id = obj_id(ci, &p.controls[ci]);
+        d.push(Op::Insert {
+            ins: Insert::Embed(json!({ "o": id, "k": ctrl_kind(&p.controls[ci]) })),
+            attrs: None,
+        });
+    };
+    for (i, ch) in p.text.chars().enumerate() {
+        if oi < objs.len() && objs[oi].0 <= i {
+            flush(d, &mut run, &run_attrs);
+            while oi < objs.len() && objs[oi].0 <= i {
+                put_obj(d, objs[oi].1);
+                oi += 1;
+            }
+        }
+        let cs = p.char_shape_id_at(i).unwrap_or(0);
+        if run_cs != Some(cs) {
+            flush(d, &mut run, &run_attrs);
+            run_cs = Some(cs);
+            run_attrs = opt(&one(K_CHAR, fmt.char_shape(cs)));
+        }
+        run.push(ch);
+    }
+    flush(d, &mut run, &run_attrs);
+    while oi < objs.len() {
+        put_obj(d, objs[oi].1);
+        oi += 1;
+    }
+    d.push(Op::Insert {
+        ins: Insert::Embed(json!({ "p": 1 })),
+        attrs: opt(&para_attrs(p, fmt)),
+    });
 }
 
 /// 삽입만 있는 Delta(스토리 문서)를 문단별 원자로. 끝에 문단 끝이 없으면 빈 속성의 문단 끝으로 닫는다

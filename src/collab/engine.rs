@@ -248,6 +248,33 @@ fn story_change(old: &Delta, now: &Delta) -> Delta {
     change
 }
 
+/// [`story_change`]를 앞뒤 같은 op를 걷어낸 가운데에만 한다(키 하나에 문서 전체를 글자 단위로 비교하지 않게).
+/// 마지막 문단 끝이 같으면 뒤에 남으니 가운데는 그냥 차분, 다르면 가운데에 마지막 문단 끝이 있어 `story_change`.
+fn trimmed_change(old: &Delta, now: &Delta) -> Delta {
+    let (a, b) = (old.ops(), now.ops());
+    let pre = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let suf = a[pre..]
+        .iter()
+        .rev()
+        .zip(b[pre..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let mid = |ops: &[Op]| Delta::from_ops(ops[pre..ops.len() - suf].to_vec());
+    let (om, nm) = (mid(a), mid(b));
+    let inner = if suf > 0 { om.diff(&nm) } else { story_change(&om, &nm) };
+    let lead: usize = a[..pre].iter().map(Op::len).sum();
+    let mut change = Delta::new();
+    if lead > 0 {
+        change.push(Op::Retain { n: lead, attrs: None });
+    }
+    for op in inner.ops() {
+        change.push(op.clone());
+    }
+    let change = change.chop();
+    debug_assert_eq!(old.compose(&change), *now, "앞뒤를 걷은 차분이 문서에 닿지 않는다");
+    change
+}
+
 /// 스토리 하나: 상태 `old`와 문서 문단의 차이(새 개체에 id를 준 것, 없으면 `None`)와 바뀐 뒤 스토리.
 pub(super) fn story_diff(
     old: &Delta,
@@ -256,7 +283,7 @@ pub(super) fn story_diff(
     ids: &mut dyn IdGen,
 ) -> Result<(Option<Delta>, Delta), String> {
     let now = paras_to_delta(paras, keys, &mut |_, _, _| 0);
-    let change = story_change(&erase_ids(old), &now);
+    let change = trimmed_change(&erase_ids(old), &now);
     if change
         .ops()
         .iter()
