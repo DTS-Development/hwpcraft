@@ -88,7 +88,6 @@ interface PendingReset { rev: number; floor?: number; meta: string }
 const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : undefined);
 const metaText = (v: unknown): string => (typeof v === 'object' && v !== null && !Array.isArray(v) ? JSON.stringify(v) : '');
 const samePos = (a: Pos | null, b: Pos | null) => a === b || (!!a && !!b && a.k === b.k && a.p === b.p);
-const samePlace = (a: Place, b: Place) => JSON.stringify(a) === JSON.stringify(b);
 
 /** 받는 collab-* 메시지(접두 뒤 이름). 나머지(ack·role·locks 등)는 쓰지 않는다. */
 /** 보기 전용이 내보내지 않는 메시지. */
@@ -107,10 +106,13 @@ export function createCollabSync(deps: CollabSyncDeps) {
   let resyncing = false;
   let canUndo = false;
   let canRedo = false;
-  let opening = false;
+  /** 끝나지 않은 열기 수(열기는 차례로 돈다). */
+  let opening = 0;
   let composing = false;
   /** 조합 중 미룬 편집 묶음이 있다. */
   let editLate = false;
+  /** 미룬 묶음을 앞 단계에 합칠지(미룬 기록이 모두 합치기였을 때만). */
+  let lateMerge = false;
   /** 세션에 아직 알리지 않은 문서 변경이 있을 수 있다. */
   let dirty = false;
   let held: Record<string, unknown>[] = [];
@@ -153,7 +155,7 @@ export function createCollabSync(deps: CollabSyncDeps) {
   }
 
   /** 세션이 문서를 바꿀 일 앞뒤로 커서 위치를 옮긴다. */
-  function tracking<T>(run: () => T): T {
+  function tracking(run: () => Tick): Tick {
     if (!engine) return run();
     // 내 캐럿은 커서 옵션과 상관없이 받은 변경을 따라 옮긴다.
     const mine = deps.selection();
@@ -172,10 +174,12 @@ export function createCollabSync(deps: CollabSyncDeps) {
     const r = run();
     if (!engine) return r;
     engine.tracked().forEach((p, i) => slots[i]?.(p));
-    if (mine && moved.anchor && moved.head && (!samePos(moved.anchor, myPos[0]) || !samePos(moved.head, myPos[1]))) {
+    // 문서가 바뀌었으면 같은 Pos라도 편집기 위치(문단·칸 번호)가 달라질 수 있다: 늘 다시 구해 놓는다.
+    // 편집기는 이어지는 화면 갱신에서 이 선택을 되살린다(갱신이 선택을 지우므로 같은 값이어도 넘긴다).
+    if (r.changed && mine && moved.anchor && moved.head) {
       const anchor = engine.placeOf(moved.anchor);
       const head = engine.placeOf(moved.head);
-      if (anchor && head && (!samePlace(anchor, mine.anchor) || !samePlace(head, mine.head))) deps.setSelection({ anchor, head });
+      if (anchor && head) deps.setSelection({ anchor, head });
     }
     draw();
     return r;
@@ -254,7 +258,7 @@ export function createCollabSync(deps: CollabSyncDeps) {
   }
 
   function release(): void {
-    while (!opening && !composing && held.length > 0) handleNow(held.shift()!);
+    while (opening === 0 && !composing && held.length > 0) handleNow(held.shift()!);
   }
 
   function onCursors(list: unknown): void {
@@ -291,7 +295,7 @@ export function createCollabSync(deps: CollabSyncDeps) {
 
   /** 내 커서를 보낸다(켜져 있고 바뀐 때만). 조합 중에는 보내지 않는다. */
   function sendCursor(): void {
-    if (!on || !cursorsOn || composing || opening || !engine) return;
+    if (!on || !cursorsOn || composing || opening > 0 || !engine) return;
     const sel = deps.selection();
     const anchor = sel ? engine.posOf(sel.anchor) : null;
     const head = sel ? engine.posOf(sel.head) : null;
@@ -312,12 +316,12 @@ export function createCollabSync(deps: CollabSyncDeps) {
 
     /** open 메시지를 받은 순간(문서를 바꾸기 전). 그 뒤 collab-* 는 열기가 끝날 때까지 쥔다. */
     opening(): void {
-      opening = true;
+      opening += 1;
     },
 
     /** 열기가 끝났다. 실패면 앞 문서와 세션이 그대로다. */
     opened(ok: boolean, flags: OpenFlags): void {
-      opening = false;
+      opening = Math.max(0, opening - 1);
       if (ok) {
         const had = engine !== null || pendingReset !== null;
         on = flags.sync || had;
@@ -347,7 +351,7 @@ export function createCollabSync(deps: CollabSyncDeps) {
     handle(d: Record<string, unknown>): void {
       const kind = typeof d.type === 'string' ? d.type.slice(PREFIX.length + 1) : '';
       if (!HANDLED.has(kind)) return;
-      if (opening || composing) { held.push(d); return; }
+      if (opening > 0 || composing) { held.push(d); return; }
       handleNow(d);
     },
 
@@ -359,7 +363,7 @@ export function createCollabSync(deps: CollabSyncDeps) {
     /** 명령 하나가 기록됐다. `merge`면 바로 앞 되돌리기 단계에 합친다. */
     edited(merge: boolean): void {
       if (!engine || readOnly) return;
-      if (composing) { editLate = true; dirty = true; return; }
+      if (composing) { lateMerge = editLate ? lateMerge && merge : merge; editLate = true; dirty = true; return; }
       dirty = false;
       take(engine.edited(merge, deps.now()));
       sendCursor();
@@ -383,7 +387,7 @@ export function createCollabSync(deps: CollabSyncDeps) {
       if (editLate) {
         editLate = false;
         dirty = false;
-        if (engine && !readOnly) take(engine.edited(false, deps.now()));
+        if (engine && !readOnly) take(engine.edited(lateMerge, deps.now()));
       }
       release();
       sendCursor();

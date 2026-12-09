@@ -343,6 +343,8 @@ export class InputHandler {
   private remoteCursors: RemoteCursorRenderer;
   /** PPM 동시 편집: 켜져 있으면 되돌리기·다시 하기를 세션이 맡는다. */
   private collabUndo: CollabUndo | null = null;
+  /** PPM 동시 편집: 다음 화면 갱신(refreshAfterCollab)에서 되살릴 내 선택. */
+  private collabSelection: { anchor: DocumentPosition; head: DocumentPosition } | null = null;
   private fieldMarker: FieldMarkerRenderer;
   private selectionRenderer: SelectionRenderer;
   private history: CommandHistory;
@@ -5714,8 +5716,13 @@ export class InputHandler {
     return { anchor: plain(anchor), head: plain(head) };
   }
 
-  /** 받은 변경을 따라 옮긴 내 캐럿·선택을 놓는다(화면 갱신은 이어지는 refreshAfterCollab 이 한다). */
+  /** 받은 변경을 따라 옮긴 내 캐럿·선택을 놓는다. 이어지는 refreshAfterCollab 이 파생 상태를 지운 뒤 되살린다. */
   setCollabSelection(anchor: DocumentPosition, head: DocumentPosition): void {
+    this.collabSelection = { anchor, head };
+    this.applySelection(anchor, head);
+  }
+
+  private applySelection(anchor: DocumentPosition, head: DocumentPosition): void {
     this.cursor.clearSelection();
     this.cursor.moveTo(anchor);
     if (JSON.stringify(anchor) !== JSON.stringify(head)) {
@@ -5724,9 +5731,15 @@ export class InputHandler {
     }
   }
 
-  /** 세션이 문서를 바꾼 뒤(받은 변경·되돌리기·보정) 파생 상태를 지우고 다시 그린다. */
+  /**
+   * 세션이 문서를 바꾼 뒤(받은 변경·되돌리기·보정) 파생 상태를 지우고 다시 그린다. 지우기가 선택도 풀므로
+   * 옮겨 둔 내 선택이 있으면 되살린다(머리말·각주·글상자 캐럿은 옮길 수 없어 선택만 풀린다).
+   */
   refreshAfterCollab(): void {
     this.resetDerivedStateAfterHistoryJump();
+    const sel = this.collabSelection;
+    this.collabSelection = null;
+    if (sel) this.applySelection(sel.anchor, sel.head);
     this.afterEdit();
   }
 

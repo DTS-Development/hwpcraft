@@ -7,7 +7,7 @@ const place = (charOffset: number): Place => ({ sectionIndex: 0, paragraphIndex:
 /** 가짜 세션: 부른 순서를 적고, 위치는 본문 오프셋 그대로 쓴다. */
 function fakeEngine(log: string[], opts: { readOnly: boolean }) {
   let tracked: Pos[] = [];
-  const state = { resyncing: false, shift: 0, out: [] as object[] };
+  const state = { resyncing: false, shift: 0, para: 0, out: [] as object[] };
   const tick = (extra: Partial<Tick> = {}): Tick => {
     const out = state.out;
     state.out = [];
@@ -31,7 +31,7 @@ function fakeEngine(log: string[], opts: { readOnly: boolean }) {
     reset: (rev) => { log.push(`reset:${rev}`); state.resyncing = false; return tick({ lost: 0, changed: true }); },
     snapshot: () => { log.push('snapshot'); return { bytes: new Uint8Array([1]), meta: '{"ids":[]}', rev: 7 }; },
     posOf: (p) => (p.cellIndex === undefined ? { k: 'b:1', p: p.charOffset } : null),
-    placeOf: (p) => place(p.p),
+    placeOf: (p) => ({ ...place(p.p), paragraphIndex: state.para }),
     setTracked: (l) => { tracked = l; },
     tracked: () => tracked,
     free: () => { log.push('free'); },
@@ -158,7 +158,7 @@ test('되돌리기는 세션이 맡는다', () => {
   s.c.handle(state(0));
   s.c.mutated();
   assert.equal(s.c.undo(true), true);
-  assert.deepEqual(s.log.slice(-3), ['edited:false', 'undo:true', 'changed']);
+  assert.deepEqual(s.log.slice(-4), ['edited:false', 'undo:true', 'caret:2', 'changed']);
 });
 
 test('reset이 다시 열기보다 먼저 오면 열린 뒤 얹는다', () => {
@@ -301,4 +301,43 @@ test('bridge: 저장본 요청 거절(둘 다 표시, 동시 편집 아님)', as
   s.bridge.handle({ type: 'hwpcraft:request-bytes', id: 'r2', purpose: 'save', snapshot: true });
   await wait();
   assert.deepEqual(s.posted.map((m) => m.reason), ['invalid-argument', 'not-sync']);
+});
+
+test('같은 Pos라도 바뀐 문서에서는 캐럿을 다시 놓는다(위에 문단이 생겼다)', () => {
+  const s = setup();
+  openSync(s.c);
+  s.c.handle(state(0));
+  s.engines[0].state.para = 1;
+  s.c.handle(apply);
+  assert.ok(s.log.includes('caret:2'));
+  assert.equal(s.sel().head.paragraphIndex, 1);
+});
+
+test('조합 중 미룬 기록의 합치기 여부를 지킨다', () => {
+  const s = setup();
+  openSync(s.c);
+  s.c.handle(state(0));
+  s.log.length = 0;
+  s.c.compositionStart();
+  s.c.edited(true);
+  s.c.compositionEnd();
+  assert.deepEqual(s.log, ['edited:true']);
+  s.c.compositionStart();
+  s.c.edited(false);
+  s.c.edited(true);
+  s.c.compositionEnd();
+  assert.equal(s.log.at(-1), 'edited:false');
+});
+
+test('열기가 둘 겹치면 둘 다 끝난 뒤 쥔 메시지를 처리한다', () => {
+  const s = setup();
+  openSync(s.c);
+  s.c.handle(state(0));
+  s.c.opening();
+  s.c.opening();
+  s.c.handle(apply);
+  s.c.opened(false, { sync: true, cursors: true, readOnly: false });
+  assert.ok(!s.log.includes('message:hwpcraft:collab-apply'));
+  s.c.opened(false, { sync: true, cursors: true, readOnly: false });
+  assert.ok(s.log.includes('message:hwpcraft:collab-apply'));
 });
