@@ -39,8 +39,8 @@ const open = (bridge: any, name: string, extra: object = {}) =>
 test('ready 에 지원 open 옵션 목록이 실린다', () => {
   const { bridge, posted } = setup();
   bridge.sendReady();
-  assert.deepEqual(posted, [{ type: 'hwpcraft:ready', openOptions: ['readOnly', 'chrome', 'zoomControls'] }]);
-  assert.deepEqual([...SUPPORTED_OPEN_OPTIONS], ['readOnly', 'chrome', 'zoomControls']);
+  assert.deepEqual(posted, [{ type: 'hwpcraft:ready', openOptions: ['readOnly', 'chrome', 'zoomControls', 'sync', 'cursors'] }]);
+  assert.deepEqual([...SUPPORTED_OPEN_OPTIONS], ['readOnly', 'chrome', 'zoomControls', 'sync', 'cursors']);
 });
 
 test('옵션 파싱: 안 주면 기본값, 잘못된 타입도 기본값', () => {

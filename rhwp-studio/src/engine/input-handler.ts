@@ -65,6 +65,10 @@ import { emitHeaderFooterModeChanged } from './header-footer-mode';
 import { CellBlockLetterImeGuard } from '@/command/contextual-shortcut';
 import { ImeNavigationGuard } from './ime-navigation-guard';
 import { isViewReadOnly, isReadOnlyKeyBlocked } from '@/ppm/view-state';
+import { RemoteCursorRenderer } from './remote-cursor-renderer';
+
+/** PPM 동시 편집의 되돌리기(세션). `active`가 거짓이면 편집기 기록을 쓴다. */
+export interface CollabUndo { active(): boolean; undo(redo: boolean): boolean; canUndo(): boolean; canRedo(): boolean }
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const DRAG_SCROLL_EDGE_PX = 48;
@@ -335,6 +339,10 @@ export class InputHandler {
   private cursor: CursorState;
   private formActionOnly = false;
   private caret: CaretRenderer;
+  /** PPM 동시 편집: 다른 사람 커서. */
+  private remoteCursors: RemoteCursorRenderer;
+  /** PPM 동시 편집: 켜져 있으면 되돌리기·다시 하기를 세션이 맡는다. */
+  private collabUndo: CollabUndo | null = null;
   private fieldMarker: FieldMarkerRenderer;
   private selectionRenderer: SelectionRenderer;
   private history: CommandHistory;
@@ -603,6 +611,7 @@ export class InputHandler {
   ) {
     this.cursor = new CursorState(wasm);
     this.caret = new CaretRenderer(container, virtualScroll);
+    this.remoteCursors = new RemoteCursorRenderer(container, virtualScroll);
     this.fieldMarker = new FieldMarkerRenderer(container, virtualScroll);
     this.selectionRenderer = new SelectionRenderer(container, virtualScroll);
     this.history = new CommandHistory();
@@ -827,6 +836,7 @@ export class InputHandler {
     // updatePosition은 CaretRenderer가 현재 rect를 보유하지 않으면 no-op이고 display도 바꾸지
     // 않는다. textarea focus가 순간 빠진 상태에서도 화면에 남은 캐럿은 새 쪽 슬롯을 따라야 한다.
     this.caret.updatePosition(this.viewportManager.getZoom());
+    this.remoteCursors.render(this.viewportManager.getZoom());
     if (this.active && this.fieldMarker.isVisible) this.updateFieldMarkers();
     if (this.cursor.hasSelection()) this.updateSelection();
     if (this.cursor.isInCellSelectionMode()) this.updateCellSelection();
@@ -3052,6 +3062,8 @@ export class InputHandler {
   private handleUndo(): void {
     this.withCommandErrorBoundary('undo', () => {
       this.flushDeferredPaginationIfNeeded('before-undo', false);
+      // 동시 편집: 내 편집만 되돌린다(세션이 문서를 고치고 화면 갱신을 부른다).
+      if (this.collabUndo?.active()) { this.collabUndo.undo(false); return; }
       let newPos: DocumentPosition | null;
       try { newPos = this.history.undo(this.wasm); }
       catch (error) { this.handleCharFormatError(error); return; }
@@ -3074,6 +3086,7 @@ export class InputHandler {
   private handleRedo(): void {
     this.withCommandErrorBoundary('redo', () => {
       this.flushDeferredPaginationIfNeeded('before-redo', false);
+      if (this.collabUndo?.active()) { this.collabUndo.undo(true); return; }
       let newPos: DocumentPosition | null;
       try { newPos = this.history.redo(this.wasm); }
       catch (error) { this.handleCharFormatError(error); return; }
@@ -5674,10 +5687,64 @@ export class InputHandler {
   }
 
   /** Undo 가능한가? */
-  canUndo(): boolean { return this.history.canUndo(); }
+  canUndo(): boolean { return this.collabUndo?.active() ? this.collabUndo.canUndo() : this.history.canUndo(); }
 
   /** Redo 가능한가? */
-  canRedo(): boolean { return this.history.canRedo(); }
+  canRedo(): boolean { return this.collabUndo?.active() ? this.collabUndo.canRedo() : this.history.canRedo(); }
+
+  // ---- PPM 동시 편집 연결(host-install 이 부른다)
+
+  /** 되돌리기를 세션에 맡기고, 명령이 기록될 때마다 `recorded`를 부른다. null 이면 둘 다 푼다. */
+  setCollab(undo: CollabUndo | null, recorded: ((merged: boolean) => void) | null): void {
+    this.collabUndo = undo;
+    this.history.onRecorded = recorded;
+  }
+
+  /** 동시 편집 위치로 실을 수 있는 내 캐럿·선택(본문·본문 표 칸). 머리말·각주·글상자·겹친 표면 null. */
+  getCollabSelection(): { anchor: DocumentPosition; head: DocumentPosition } | null {
+    if (this.cursor.isInHeaderFooter() || this.cursor.isInFootnote() || this.cursor.isInTextBox()) return null;
+    const head = this.cursor.getPosition();
+    const anchor = this.cursor.getSelection()?.anchor ?? head;
+    const flat = (p: DocumentPosition) => (p.cellPath?.length ?? 0) <= 1 && !p.isTextBox;
+    if (!flat(head) || !flat(anchor)) return null;
+    const plain = (p: DocumentPosition): DocumentPosition => ({
+      sectionIndex: p.sectionIndex, paragraphIndex: p.paragraphIndex, charOffset: p.charOffset,
+      ...(p.cellIndex !== undefined ? { parentParaIndex: p.parentParaIndex, controlIndex: p.controlIndex, cellIndex: p.cellIndex, cellParaIndex: p.cellParaIndex } : {}),
+    });
+    return { anchor: plain(anchor), head: plain(head) };
+  }
+
+  /** 받은 변경을 따라 옮긴 내 캐럿·선택을 놓는다(화면 갱신은 이어지는 refreshAfterCollab 이 한다). */
+  setCollabSelection(anchor: DocumentPosition, head: DocumentPosition): void {
+    this.cursor.clearSelection();
+    this.cursor.moveTo(anchor);
+    if (JSON.stringify(anchor) !== JSON.stringify(head)) {
+      this.cursor.setAnchor();
+      this.cursor.moveTo(head);
+    }
+  }
+
+  /** 세션이 문서를 바꾼 뒤(받은 변경·되돌리기·보정) 파생 상태를 지우고 다시 그린다. */
+  refreshAfterCollab(): void {
+    this.resetDerivedStateAfterHistoryJump();
+    this.afterEdit();
+  }
+
+  /** 다른 사람 커서를 그린다. 자리를 찾지 못한 커서는 뺀다. */
+  setRemoteCursors(list: Array<{ conn: string; name: string; color: string; head: DocumentPosition | null }>): void {
+    const carets = [];
+    for (const c of list) {
+      const p = c.head;
+      if (!p) continue;
+      try {
+        const rect = p.cellIndex !== undefined && p.parentParaIndex !== undefined && p.controlIndex !== undefined && p.cellParaIndex !== undefined
+          ? this.wasm.getCursorRectInCell(p.sectionIndex, p.parentParaIndex, p.controlIndex, p.cellIndex, p.cellParaIndex, p.charOffset)
+          : this.wasm.getCursorRect(p.sectionIndex, p.paragraphIndex, p.charOffset);
+        if (rect && rect.pageIndex !== undefined) carets.push({ conn: c.conn, name: c.name, color: c.color, rect });
+      } catch { /* 자리가 화면에 없다 */ }
+    }
+    this.remoteCursors.set(carets, this.viewportManager.getZoom());
+  }
 
   /** Undo 실행 (커맨드 시스템용) */
   performUndo(): void { this.handleUndo(); }

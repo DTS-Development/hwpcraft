@@ -12,7 +12,20 @@ import { gotoLocation, type GotoHit } from './host-goto.ts';
 import { PpmHostFonts } from './host-fonts.ts';
 import { setHostOutput } from './host-output.ts';
 import { isHostConnected, PPM_HOST_MARKER } from './host-mode.ts';
-import { isReadOnlyAllowed, setViewOptions, type ViewOptions } from './view-state.ts';
+import { getViewOptions, isReadOnlyAllowed, setEditHold, setViewOptions, type ViewOptions } from './view-state.ts';
+import { createCollabSync, type CollabSync, type Place, type SyncEngine } from './collab-sync.ts';
+
+/** 동시 편집이 쓰는 입력 처리기 부분(구조적 타입). */
+interface CollabInput {
+  setCollab(
+    undo: { active(): boolean; undo(redo: boolean): boolean; canUndo(): boolean; canRedo(): boolean } | null,
+    recorded: ((merged: boolean) => void) | null,
+  ): void;
+  getCollabSelection(): { anchor: Place; head: Place } | null;
+  setCollabSelection(anchor: Place, head: Place): void;
+  refreshAfterCollab(): void;
+  setRemoteCursors(list: Array<{ conn: string; name: string; color: string; head: Place | null }>): void;
+}
 
 interface ReportArtifact { bytes: Uint8Array; contentLoss: { count: number; losses: SaveSnapshot['losses'] } }
 
@@ -47,6 +60,11 @@ export interface HostInstallOptions {
   setMutationGuard(on: boolean): void;
   /** chrome 숨김(메뉴·도구 상자·서식 막대·눈금자·상태 막대, zoomControls 면 확대 묶음만 남김)을 적용한다. */
   setChrome(view: ViewOptions): void;
+  /** 동시 편집(open 옵션 sync). 지금 문서로 세션을 만들고, 입력 처리기(문서를 연 뒤에 생긴다)를 돌려준다. */
+  collab?: {
+    createEngine(rev: number, floor: number | undefined, meta: string, readOnly: boolean): SyncEngine;
+    input(): CollabInput | null;
+  };
 }
 
 /** 부모 없이 열었을 때 안내를 덮어 둔다. */
@@ -137,6 +155,8 @@ export function installPpmHost(opts: HostInstallOptions): boolean {
   opts.setFontProvider(fonts);
   opts.setExternalLinkBlocked(() => isExternalLinkBlockedBy(overrides));
 
+  const collab = opts.collab ? installCollab(opts, opts.collab) : undefined;
+
   const bridge = createHostBridge({
     post: (message, transfer) => window.parent.postMessage(message, window.location.origin, transfer),
     ready: () => opts.initPromise.then(() => undefined),
@@ -144,6 +164,13 @@ export function installPpmHost(opts: HostInstallOptions): boolean {
       await opts.loadDocument(name, bytes);
       if (opts.wasm.getSourceFormat() !== 'hwp' && opts.wasm.getSourceFormat() !== 'hwpx') {
         throw new Error('HWP·HWPX 가 아닌 문서입니다');
+      }
+      // 입력 처리기는 첫 문서를 연 뒤에 생긴다. 열 때마다 연결한다(같은 값이라 거듭 불러도 된다).
+      if (collab) {
+        opts.collab?.input()?.setCollab(
+          { active: collab.active, undo: collab.undo, canUndo: collab.canUndo, canRedo: collab.canRedo },
+          (merged) => collab.edited(merged),
+        );
       }
     },
     setOverrides: (next) => { overrides = next; refreshHiddenSurfaces(); },
@@ -170,6 +197,7 @@ export function installPpmHost(opts: HostInstallOptions): boolean {
       refreshHiddenSurfaces();
     },
     setMutationGuard: (on) => opts.setMutationGuard(on),
+    collab,
     goto: (location) => gotoLocation(location, {
       findHits: (text) => opts.wasm.searchAllText(text, true, true),
       // 표가 아닌 컨트롤이면 던진다 — 글상자 일치를 가려내는 데 쓴다.
@@ -206,4 +234,45 @@ export function installPpmHost(opts: HostInstallOptions): boolean {
     (e) => bridge.sendInitFailed(e),
   );
   return true;
+}
+
+/**
+ * 동시 편집 진행자를 편집기에 붙인다: 편집 이벤트·캐럿 이동·한글 조합을 알리고, 세션이 문서를 바꾸면 다시 그린다.
+ */
+function installCollab(opts: HostInstallOptions, c: NonNullable<HostInstallOptions['collab']>): CollabSync {
+  // 세션이 바꾼 문서를 다시 그리는 동안 나는 편집 이벤트는 내 편집이 아니다.
+  let refreshing = false;
+  let refreshQueued = false;
+  const sync = createCollabSync({
+    post: (m) => window.parent.postMessage(m, window.location.origin),
+    create: (rev, floor, meta, readOnly) => c.createEngine(rev, floor, meta, readOnly),
+    now: () => performance.now(),
+    setTimer: (ms, fn) => window.setTimeout(fn, ms),
+    clearTimer: (h) => window.clearTimeout(h as number),
+    // 명령 기록 도중에 불릴 수 있어 화면 갱신은 지금 작업이 끝난 뒤 한 번만 한다.
+    changed: () => {
+      if (refreshQueued) return;
+      refreshQueued = true;
+      queueMicrotask(() => {
+        refreshQueued = false;
+        refreshing = true;
+        try { c.input()?.refreshAfterCollab(); } finally { refreshing = false; }
+      });
+    },
+    selection: () => c.input()?.getCollabSelection() ?? null,
+    setSelection: (s) => c.input()?.setCollabSelection(s.anchor, s.head),
+    drawCursors: (list) => c.input()?.setRemoteCursors(list.map((x) => ({ conn: x.conn, name: x.name, color: x.color, head: x.head }))),
+    setEditHold: (on) => {
+      setEditHold(on);
+      opts.onViewChanged(getViewOptions());
+    },
+    notice: (text) => console.warn('[hwpcraft] 동시 편집:', text),
+  });
+  opts.eventBus.on('document-mutated', () => { if (!refreshing) sync.mutated(); });
+  opts.eventBus.on('cursor-rect-updated', () => sync.caretMoved());
+  opts.eventBus.on('document-changed', () => sync.redraw());
+  // 조합 중에는 받은 변경을 쥔다. 끝은 편집기의 compositionend 처리(조합 기록)가 끝난 뒤에 알린다.
+  document.addEventListener('compositionstart', () => sync.compositionStart(), true);
+  document.addEventListener('compositionend', () => { window.setTimeout(() => sync.compositionEnd(), 0); }, true);
+  return sync;
 }

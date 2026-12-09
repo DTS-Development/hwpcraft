@@ -120,6 +120,7 @@ import { installEmbedRuntime } from '@/embed/runtime';
 import { PPM_HOST } from '@/ppm/host-mode';
 import { LOCKED_COMMAND_IDS as PPM_HOST_LOCKED_FILE_COMMAND_IDS } from '@/ppm/command-policy';
 import { installPpmHost } from '@/ppm/host-install';
+import { createSyncEngine } from '@/ppm/collab-engine';
 import { isViewReadOnly } from '@/ppm/view-state';
 import { ZOOM_SLIDER_COMMAND as PPM_ZOOM_SLIDER_COMMAND, ZOOM_IN_COMMAND as PPM_ZOOM_IN_COMMAND, ZOOM_OUT_COMMAND as PPM_ZOOM_OUT_COMMAND } from '@/ppm/control-commands';
 import { subscribeFieldChanges } from '@/embed/field-events';
@@ -2436,6 +2437,10 @@ if (PPM_HOST) {
     setExternalLinkBlocked,
     onViewChanged: () => { inputHandler?.syncInputReadOnly(); },
     setMutationGuard: (on) => wasm.setMutationGuard(on),
+    collab: {
+      createEngine: (rev, floor, meta, readOnly) => createSyncEngine(() => wasm.borrowDocumentHandle(), rev, floor, meta, readOnly),
+      input: () => inputHandler ?? null,
+    },
     setChrome: (view) => {
       // chrome:false 면 머리 영역(메뉴·도구 상자·서식 막대)·눈금자·상태 막대를 숨긴다. zoomControls 는 상태 막대에 확대 묶음만 남긴다.
       setChromeVisibility({ menu: view.chrome, toolbar: view.chrome, statusbar: view.chrome || view.zoomControls });

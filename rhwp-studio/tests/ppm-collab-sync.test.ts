@@ -1,0 +1,304 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createCollabSync, type CollabSyncDeps, type Pos, type Place, type SyncEngine, type Tick } from '../src/ppm/collab-sync.ts';
+
+const place = (charOffset: number): Place => ({ sectionIndex: 0, paragraphIndex: 0, charOffset });
+
+/** 가짜 세션: 부른 순서를 적고, 위치는 본문 오프셋 그대로 쓴다. */
+function fakeEngine(log: string[], opts: { readOnly: boolean }) {
+  let tracked: Pos[] = [];
+  const state = { resyncing: false, shift: 0, out: [] as object[] };
+  const tick = (extra: Partial<Tick> = {}): Tick => {
+    const out = state.out;
+    state.out = [];
+    return { out, notices: [], changed: false, canUndo: true, canRedo: false, waiting: false, resyncing: state.resyncing, wakeIn: null, ...extra };
+  };
+  const engine: SyncEngine = {
+    message: (m) => {
+      log.push(`message:${(m as { type: string }).type}`);
+      // 받은 변경이 앞에 글자를 넣었다고 치고 추적 위치를 민다.
+      tracked = tracked.map((p) => ({ ...p, p: p.p + state.shift }));
+      return tick({ changed: true });
+    },
+    edited: (merge) => {
+      log.push(`edited:${merge}`);
+      if (!opts.readOnly) state.out.push({ type: 'hwpcraft:collab-changed', seq: 1 });
+      return tick({ result: 'sent' });
+    },
+    undo: (redo) => { log.push(`undo:${redo}`); return tick({ done: true, changed: true }); },
+    pump: () => tick(),
+    welcome: (f) => { log.push(`welcome:${f}`); },
+    reset: (rev) => { log.push(`reset:${rev}`); state.resyncing = false; return tick({ lost: 0, changed: true }); },
+    snapshot: () => { log.push('snapshot'); return { bytes: new Uint8Array([1]), meta: '{"ids":[]}', rev: 7 }; },
+    posOf: (p) => (p.cellIndex === undefined ? { k: 'b:1', p: p.charOffset } : null),
+    placeOf: (p) => place(p.p),
+    setTracked: (l) => { tracked = l; },
+    tracked: () => tracked,
+    free: () => { log.push('free'); },
+  };
+  return { engine, state };
+}
+
+function setup() {
+  const log: string[] = [];
+  const posted: any[] = [];
+  const holds: boolean[] = [];
+  let sel = { anchor: place(2), head: place(2) };
+  const engines: ReturnType<typeof fakeEngine>[] = [];
+  const drawn: any[] = [];
+  const deps: CollabSyncDeps = {
+    post: (m) => posted.push(m),
+    create: (rev, _f, meta, readOnly) => {
+      log.push(`create:${rev}:${meta}:${readOnly}`);
+      const e = fakeEngine(log, { readOnly });
+      engines.push(e);
+      return e.engine;
+    },
+    now: () => 0,
+    setTimer: () => 1,
+    clearTimer: () => {},
+    changed: () => log.push('changed'),
+    selection: () => sel,
+    setSelection: (s) => { sel = s; log.push(`caret:${s.head.charOffset}`); },
+    drawCursors: (l) => drawn.push(l),
+    setEditHold: (on) => holds.push(on),
+  };
+  const c = createCollabSync(deps);
+  return { c, log, posted, holds, engines, drawn, sel: () => sel, setSel: (s: typeof sel) => { sel = s; } };
+}
+
+const state = (rev: number, reset = false) => ({ type: 'hwpcraft:collab-sync-state', rev, reset, meta: { ids: [] } });
+const apply = { type: 'hwpcraft:collab-apply', changes: [] };
+
+function openSync(c: ReturnType<typeof setup>['c'], flags = { sync: true, cursors: true, readOnly: false }) {
+  c.opening();
+  c.opened(true, flags);
+}
+
+test('보기 전용: 커서는 보내고 편집·id 요청은 보내지 않는다', () => {
+  const s = setup();
+  openSync(s.c, { sync: true, cursors: true, readOnly: true });
+  s.c.handle(state(3));
+  assert.deepEqual(s.log, ['create:3:{"ids":[]}:true']);
+  // 보기 전용은 편집을 막지 않는다(보기 옵션이 이미 막는다).
+  assert.deepEqual(s.holds, []);
+  assert.deepEqual(s.posted, [{ type: 'hwpcraft:collab-cursor', region: 'doc', pos: { anchor: { k: 'b:1', p: 2 }, head: { k: 'b:1', p: 2 } } }]);
+  s.c.mutated();
+  s.c.edited(false);
+  s.engines[0].state.out.push({ type: 'hwpcraft:collab-id-lease', n: 4096 }, { type: 'hwpcraft:collab-changed' });
+  s.c.handle(apply);
+  assert.equal(s.c.active(), false);
+  assert.equal(s.c.undo(false), false);
+  assert.ok(!s.posted.some((m) => m.type === 'hwpcraft:collab-changed' || m.type === 'hwpcraft:collab-id-lease'));
+  assert.ok(!s.log.includes('edited:false'));
+  // 같은 자리면 다시 보내지 않고, 옮기면 보낸다.
+  s.c.caretMoved();
+  assert.equal(s.posted.length, 1);
+  s.setSel({ anchor: place(5), head: place(5) });
+  s.c.caretMoved();
+  assert.equal(s.posted.length, 2);
+});
+
+test('첫 상태가 올 때까지 편집을 막는다', () => {
+  const s = setup();
+  openSync(s.c);
+  assert.deepEqual(s.holds, [true]);
+  s.c.handle(state(0));
+  assert.deepEqual(s.holds, [true, false]);
+  assert.equal(s.c.active(), true);
+  // 재접속(reset 아님)은 세션을 그대로 둔다.
+  s.c.handle({ ...state(4), floor: 2 });
+  assert.ok(s.log.includes('welcome:2'));
+  assert.equal(s.engines.length, 1);
+});
+
+test('조합 중 받은 메시지는 쥐었다가 조합 편집을 넘긴 뒤 처리한다', () => {
+  const s = setup();
+  openSync(s.c);
+  s.c.handle(state(0));
+  s.log.length = 0;
+  s.c.compositionStart();
+  s.c.mutated();
+  s.c.handle(apply);
+  s.c.edited(false); // 조합 끝의 기록
+  assert.deepEqual(s.log, []);
+  s.c.compositionEnd();
+  assert.deepEqual(s.log.slice(0, 2), ['edited:false', 'message:hwpcraft:collab-apply']);
+});
+
+test('받은 메시지 앞에서 미룬 편집을 넘긴다', () => {
+  const s = setup();
+  openSync(s.c);
+  s.c.handle(state(0));
+  s.log.length = 0;
+  s.c.mutated();
+  s.c.handle(apply);
+  assert.deepEqual(s.log.slice(0, 2), ['edited:false', 'message:hwpcraft:collab-apply']);
+});
+
+test('받은 변경은 내 캐럿과 남의 커서를 옮긴다', () => {
+  const s = setup();
+  openSync(s.c);
+  s.c.handle(state(0));
+  s.c.handle({ type: 'hwpcraft:collab-cursors', cursors: [
+    { conn: 'x', user: 'u', name: '갑', color: '#f00', role: 'edit', region: 'doc', pos: { anchor: { k: 'b:1', p: 4 }, head: { k: 'b:1', p: 4 } } },
+  ] });
+  assert.equal(s.drawn.at(-1)[0].head.charOffset, 4);
+  s.engines[0].state.shift = 3;
+  s.c.handle(apply);
+  assert.ok(s.log.includes('caret:5'));
+  assert.equal(s.drawn.at(-1)[0].head.charOffset, 7);
+  assert.equal(s.drawn.at(-1)[0].name, '갑');
+});
+
+test('되돌리기는 세션이 맡는다', () => {
+  const s = setup();
+  openSync(s.c);
+  assert.equal(s.c.undo(false), false); // 세션 전
+  s.c.handle(state(0));
+  s.c.mutated();
+  assert.equal(s.c.undo(true), true);
+  assert.deepEqual(s.log.slice(-3), ['edited:false', 'undo:true', 'changed']);
+});
+
+test('reset이 다시 열기보다 먼저 오면 열린 뒤 얹는다', () => {
+  const s = setup();
+  openSync(s.c);
+  s.c.handle(state(0));
+  s.c.handle(state(9, true));
+  assert.ok(!s.log.includes('reset:9'));
+  s.c.opening();
+  s.c.opened(true, { sync: true, cursors: true, readOnly: false });
+  assert.ok(s.log.includes('reset:9'));
+  assert.equal(s.engines.length, 1);
+  assert.ok(!s.log.includes('free'));
+});
+
+test('다시 열기가 먼저면 세션을 쥐고 reset을 기다린다', () => {
+  const s = setup();
+  openSync(s.c);
+  s.c.handle(state(0));
+  s.engines[0].state.resyncing = true;
+  s.c.handle(apply); // 틈을 보고 다시 맞추기를 청했다
+  s.c.opening();
+  s.c.handle(state(9, true)); // 열기 중이라 쥔다
+  s.c.opened(true, { sync: false, cursors: true, readOnly: false });
+  assert.ok(s.log.includes('reset:9'));
+  assert.ok(!s.log.includes('free'));
+  assert.equal(s.c.active(), true);
+});
+
+test('다른 문서를 열면 세션을 버리고 내 커서를 지운다', () => {
+  const s = setup();
+  openSync(s.c);
+  s.c.handle(state(0));
+  assert.equal(s.posted.at(-1).region, 'doc');
+  s.c.opening();
+  s.c.opened(true, { sync: false, cursors: false, readOnly: false });
+  assert.ok(s.log.includes('free'));
+  assert.deepEqual(s.posted.at(-1), { type: 'hwpcraft:collab-cursor', region: null });
+  assert.equal(s.c.active(), false);
+});
+
+test('열기에 실패하면 앞 세션이 그대로다', () => {
+  const s = setup();
+  openSync(s.c);
+  s.c.handle(state(0));
+  s.c.opening();
+  s.c.handle(apply);
+  assert.ok(!s.log.includes('message:hwpcraft:collab-apply'));
+  s.c.opened(false, { sync: false, cursors: false, readOnly: false });
+  assert.ok(s.log.includes('message:hwpcraft:collab-apply'));
+  assert.ok(!s.log.includes('free'));
+});
+
+test('저장본: 세션이 없으면 not-sync, 있으면 확정 rev와 meta', () => {
+  const s = setup();
+  assert.throws(() => s.c.snapshot(), /not-sync/);
+  openSync(s.c);
+  s.c.handle(state(0));
+  const snap = s.c.snapshot();
+  assert.equal(snap.rev, 7);
+  assert.deepEqual(snap.meta, { ids: [] });
+  s.c.compositionStart();
+  assert.throws(() => s.c.snapshot(), /busy/);
+});
+
+// ---- host-bridge 연결: 열기 순서·저장 표시
+
+import { createHostBridge, type HostBridgeDeps } from '../src/ppm/host-bridge.ts';
+
+const OLE = new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 1, 2]);
+const wait = () => new Promise((r) => setTimeout(r, 5));
+
+function bridgeSetup(active: boolean) {
+  const posted: any[] = [];
+  const calls: string[] = [];
+  const collab = {
+    active: () => active,
+    opening: () => calls.push('opening'),
+    opened: (ok: boolean, f: { sync: boolean; cursors: boolean; readOnly: boolean }) => calls.push(`opened:${ok}:${f.sync}:${f.cursors}`),
+    handle: (d: Record<string, unknown>) => calls.push(`handle:${d.type}`),
+    snapshot: () => {
+      if (!active) throw new Error('not-sync');
+      return { bytes: new Uint8Array([7]), meta: { ids: [1] }, rev: 5 };
+    },
+  } as unknown as HostBridgeDeps['collab'];
+  const deps: HostBridgeDeps = {
+    post: (m) => posted.push(m),
+    ready: async () => {},
+    openDocument: async (n) => { calls.push(`open:${n}`); },
+    setOverrides: () => {},
+    exportCurrent: () => ({ format: 'hwp', name: 'a.hwp', bytes: new Uint8Array([9]), losses: [], lossCount: 0 }),
+    markSaved: async (n) => { calls.push(`saved:${n}`); },
+    addFonts: async () => ({ installed: [], failed: [] }),
+    goto: () => ({ ok: true }),
+    collab,
+  };
+  return { bridge: createHostBridge(deps), posted, calls };
+}
+
+test('bridge: open 은 받는 즉시 쥐기 시작하고, 열린 뒤 옵션과 함께 알린다', async () => {
+  const s = bridgeSetup(false);
+  s.bridge.handle({ type: 'hwpcraft:open', name: 'a.hwp', bytes: OLE, sync: true, cursors: true });
+  s.bridge.handle({ type: 'hwpcraft:collab-sync-state', rev: 0, reset: false });
+  await wait();
+  assert.deepEqual(s.calls, ['opening', 'handle:hwpcraft:collab-sync-state', 'open:a.hwp', 'opened:true:true:true']);
+  s.bridge.handle({ type: 'hwpcraft:open', name: 'b.pdf', bytes: new Uint8Array([1, 2, 3, 4]) });
+  await wait();
+  assert.equal(s.calls.at(-1), 'opened:false:false:false');
+});
+
+test('bridge: 동시 편집 중 저장은 확정본과 rev·meta, 저장본 요청은 저장됨 표시를 안 바꾼다', async () => {
+  const s = bridgeSetup(true);
+  s.bridge.handle({ type: 'hwpcraft:open', name: 'a.hwp', bytes: OLE, sync: true });
+  await wait();
+  s.bridge.handle({ type: 'hwpcraft:request-bytes', id: 'r1', purpose: 'save', snapshot: true });
+  await wait();
+  assert.deepEqual(s.posted[0], { type: 'hwpcraft:collab-meta', meta: { ids: [1] } });
+  assert.equal(s.posted[1].type, 'hwpcraft:bytes');
+  assert.deepEqual(s.posted[1].collab, { rev: 5, meta: { ids: [1] } });
+  assert.deepEqual([...new Uint8Array(s.posted[1].bytes)], [7]);
+  assert.ok(!s.calls.some((c) => c.startsWith('saved:')));
+  s.bridge.handle({ type: 'hwpcraft:request-bytes', id: 'r2', purpose: 'save' });
+  await wait();
+  assert.deepEqual(s.posted[3].collab, { rev: 5, meta: { ids: [1] } });
+  assert.equal(s.calls.at(-1), 'saved:a.hwp');
+  // local: 화면 그대로, 저장됨 표시 없음.
+  const n = s.calls.length;
+  s.bridge.handle({ type: 'hwpcraft:request-bytes', id: 'r3', purpose: 'save', local: true });
+  await wait();
+  assert.equal(s.posted.at(-1).collab, undefined);
+  assert.deepEqual([...new Uint8Array(s.posted.at(-1).bytes)], [9]);
+  assert.equal(s.calls.length, n);
+});
+
+test('bridge: 저장본 요청 거절(둘 다 표시, 동시 편집 아님)', async () => {
+  const s = bridgeSetup(false);
+  s.bridge.handle({ type: 'hwpcraft:open', name: 'a.hwp', bytes: OLE });
+  await wait();
+  s.bridge.handle({ type: 'hwpcraft:request-bytes', id: 'r1', purpose: 'save', snapshot: true, local: true });
+  s.bridge.handle({ type: 'hwpcraft:request-bytes', id: 'r2', purpose: 'save', snapshot: true });
+  await wait();
+  assert.deepEqual(s.posted.map((m) => m.reason), ['invalid-argument', 'not-sync']);
+});

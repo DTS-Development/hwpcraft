@@ -44,6 +44,16 @@ function snapshotIdBudget(wasm: WasmBridge): number {
 export class CommandHistory {
   lastFailureRecovery: RollbackOutcome = 'unknown';
 
+  /**
+   * PPM 동시 편집: 명령 하나가 기록될 때마다 부른다(`merged`면 바로 앞 단계에 합쳐졌다).
+   * 문서를 바꾼 직후라 세션이 이 변경을 묶어 보낸다. 이 훅이 던져도 기록은 그대로 둔다.
+   */
+  onRecorded: ((merged: boolean) => void) | null = null;
+
+  private recorded(merged: boolean): void {
+    try { this.onRecorded?.(merged); } catch (error) { console.error('[history] onRecorded 실패', error); }
+  }
+
   /** 동일 엔트리·순서의 양 스택을 확인한다. counts만으로 redo 파괴를 숨기지 않는다. */
   recoveryCheckpoint(): () => boolean {
     const undo = [...this.undoStack], redo = [...this.redoStack];
@@ -145,6 +155,7 @@ export class CommandHistory {
         // redo 스택 정리 (리소스 해제 후 비움)
         discardAll(this.redoStack, wasm);
         this.redoStack = [];
+        this.recorded(true);
         return cursorAfter;
       }
     }
@@ -166,6 +177,7 @@ export class CommandHistory {
     if ((command.snapshotResourceCount?.() ?? 0) > 0) {
       this.enforceSnapshotBudget(wasm);
     }
+    this.recorded(false);
 
     return cursorAfter;
   }
@@ -265,6 +277,7 @@ export class CommandHistory {
           discardAll(this.redoStack, wasm);
         }
         this.redoStack = [];
+        this.recorded(true);
         return;
       }
     }
@@ -287,6 +300,7 @@ export class CommandHistory {
     if (wasm) {
       this.enforceSnapshotBudget(wasm);
     }
+    this.recorded(false);
   }
 
   canUndo(): boolean { return this.undoStack.length > 0; }

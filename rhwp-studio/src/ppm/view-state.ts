@@ -8,7 +8,7 @@
  */
 
 /** ready 메시지에 싣는 지원 옵션 목록(네 포크 공통 형태). 빌드 시점 상수다. */
-export const SUPPORTED_OPEN_OPTIONS: readonly string[] = ['readOnly', 'chrome', 'zoomControls'];
+export const SUPPORTED_OPEN_OPTIONS: readonly string[] = ['readOnly', 'chrome', 'zoomControls', 'sync', 'cursors'];
 
 export interface ViewOptions {
   /** true 면 문서 편집 입력·명령·저장 시도를 모두 막는다. */
@@ -31,11 +31,14 @@ export function parseViewOptions(d: Record<string, unknown>): ViewOptions {
 }
 
 let current: ViewOptions = DEFAULT_VIEW_OPTIONS;
+/** 동시 편집이 첫 상태를 기다리거나 다시 맞추는 동안 편집 입력을 잠시 막는다(보기 옵션과 별개). */
+let editHold = false;
 
 export function getViewOptions(): ViewOptions { return current; }
 export function setViewOptions(next: ViewOptions): void { current = next; }
-/** 지금 열린 문서가 읽기 전용이면 true. 편집 입력 경로의 첫 줄에서 부른다. */
-export function isViewReadOnly(): boolean { return current.readOnly; }
+export function setEditHold(on: boolean): void { editHold = on; }
+/** 지금 열린 문서를 편집할 수 없으면 true(읽기 전용이거나 동시 편집 대기). 편집 입력 경로의 첫 줄에서 부른다. */
+export function isViewReadOnly(): boolean { return current.readOnly || editHold; }
 
 /**
  * 읽기 전용에서 허용하는 명령 id. 목록에 없으면 막는다(새 명령은 기본이 막힘).

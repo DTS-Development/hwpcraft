@@ -9,6 +9,7 @@
 import { sanitizeOverrides, type CommandOverrides } from './command-policy.ts';
 import type { GotoOutcome } from './host-goto.ts';
 import { DEFAULT_VIEW_OPTIONS, SUPPORTED_OPEN_OPTIONS, parseViewOptions, type ViewOptions } from './view-state.ts';
+import type { CollabSync } from './collab-sync.ts';
 
 export const PREFIX = 'hwpcraft';
 
@@ -59,6 +60,8 @@ export interface HostBridgeDeps {
   applyView?(options: ViewOptions): void;
   /** 문서 변경 메서드를 막는 최후 방어선. 열기가 끝난 뒤에 켜고, 다음 열기 전에 끈다. */
   setMutationGuard?(on: boolean): void;
+  /** 동시 편집(open 옵션 sync·cursors). 안 주면 collab-* 메시지를 무시한다. */
+  collab?: CollabSync;
 }
 
 /** 파일 앞머리로 HWP(OLE2)·HWPX(zip)만 통과시킨다. PDF·HML 등은 host 모드에서 거절. */
@@ -136,12 +139,22 @@ export function createHostBridge(deps: HostBridgeDeps) {
   const fail = (error: string) => deps.post({ type: `${PREFIX}:failed`, error });
 
   async function handleOpen(d: Record<string, unknown>): Promise<void> {
+    let ok = false;
+    try {
+      ok = await openOnce(d);
+    } finally {
+      // 동시 편집: 열기가 끝난 뒤(실패면 앞 문서 그대로) 쥐고 있던 collab-* 를 처리한다.
+      deps.collab?.opened(ok, { sync: d.sync === true, cursors: d.cursors === true, readOnly: view.readOnly });
+    }
+  }
+
+  async function openOnce(d: Record<string, unknown>): Promise<boolean> {
     docMatchesParent = false;
     const name = typeof d.name === 'string' ? d.name : '';
     const bytes = toBytes(d.bytes);
-    if (!bytes || bytes.length === 0) return fail(failureText('open', 'invalid-bytes'));
+    if (!bytes || bytes.length === 0) { fail(failureText('open', 'invalid-bytes')); return false; }
     const openFormat = sniffHwpFormat(bytes);
-    if (!openFormat) return fail(failureText('open', 'unsupported-format'));
+    if (!openFormat) { fail(failureText('open', 'unsupported-format')); return false; }
     const policy = d.policy as { overrides?: unknown } | undefined;
     deps.setOverrides(sanitizeOverrides(policy?.overrides));
     // 보기 옵션은 문서마다 따로다: 안 준 open 은 기본값으로 덮어쓴다.
@@ -161,6 +174,7 @@ export function createHostBridge(deps: HostBridgeDeps) {
       view = nextView;
       deps.applyView?.(view);
       deps.setMutationGuard?.(nextView.readOnly);
+      return true;
     } catch (e) {
       console.error('[hwpcraft] 문서 열기 실패', e);
       // 앞 문서가 되살아나므로 옵션도 앞 값으로 되돌린다(앞 문서가 없으면 기본값이다).
@@ -168,6 +182,7 @@ export function createHostBridge(deps: HostBridgeDeps) {
       deps.applyView?.(prevView);
       deps.setMutationGuard?.(prevView.readOnly && opened !== null);
       fail(failureText('open', 'open-failed'));
+      return false;
     }
   }
 
@@ -179,6 +194,10 @@ export function createHostBridge(deps: HostBridgeDeps) {
     const purpose = d.purpose as Purpose;
     const reject = (reason: string, detail?: object) =>
       deps.post({ type: `${PREFIX}:bytes-failed`, id, purpose, reason, ...(detail ? { detail } : {}) });
+    // 표시(snapshot: 서버 저장본, local: 화면 그대로)는 둘 중 하나만. 인자부터 본다(다시 물어도 고쳐지지 않는다).
+    const snapshotMark = d.snapshot === true;
+    const localMark = d.local === true;
+    if (snapshotMark && localMark) return reject('invalid-argument');
     try {
       await deps.ready();
     } catch {
@@ -186,6 +205,18 @@ export function createHostBridge(deps: HostBridgeDeps) {
     }
     // 읽기 전용 문서는 저장 요청을 거절한다(네 앱 공통). 검사·미리보기는 그대로 답한다.
     if (purpose === 'save' && view.readOnly) return reject('read-only');
+    // 동시 편집 중의 저장·저장본은 서버가 확정한 문서다(미확정 편집 제외). local·검사·미리보기는 화면 그대로.
+    const synced = purpose === 'save' && !localMark && deps.collab?.active() === true;
+    if (purpose === 'save' && snapshotMark && !synced) return reject('not-sync');
+    if (synced) {
+      const confirmed = syncedBytes();
+      if (!confirmed.ok) return reject(confirmed.reason);
+      const { name, buf, rev, meta } = confirmed;
+      deps.post({ type: `${PREFIX}:bytes`, id, purpose, name, bytes: buf, collab: { rev, meta } }, [buf]);
+      // 저장본 요청은 사용자 저장이 아니다(저장됨 표시를 바꾸지 않는다).
+      if (!snapshotMark) await deps.markSaved(name);
+      return;
+    }
     let snap: SaveSnapshot;
     try {
       snap = deps.exportCurrent();
@@ -199,8 +230,25 @@ export function createHostBridge(deps: HostBridgeDeps) {
     const name = saveFileName(snap.name, snap.format);
     const buf = toArrayBuffer(snap.bytes);
     deps.post({ type: `${PREFIX}:bytes`, id, purpose, name, bytes: buf }, [buf]);
-    // check·preview 는 문서 상태를 바꾸지 않는다.
-    if (purpose === 'save') await deps.markSaved(name);
+    // check·preview·local 은 문서 상태를 바꾸지 않는다.
+    if (purpose === 'save' && !localMark) await deps.markSaved(name);
+  }
+
+  /** 서버가 확정한 문서의 바이트. 저장본 메타(collab-meta)를 먼저 부모에 보낸다. */
+  function syncedBytes(): { ok: true; name: string; buf: ArrayBuffer; rev: number; meta: Record<string, unknown> } | { ok: false; reason: string } {
+    if (!opened) return { ok: false, reason: 'not-ready' };
+    let made: { bytes: Uint8Array; meta: Record<string, unknown>; rev: number };
+    try {
+      made = deps.collab!.snapshot();
+    } catch (e) {
+      const m = e instanceof Error ? e.message : '';
+      if (m === 'not-sync' || m === 'busy') return { ok: false, reason: m };
+      console.error('[hwpcraft] 저장본 만들기 실패', e);
+      return { ok: false, reason: 'export-failed' };
+    }
+    deps.post({ type: `${PREFIX}:collab-meta`, meta: made.meta });
+    const format = opened.format;
+    return { ok: true, name: saveFileName(opened.name, format), buf: toArrayBuffer(made.bytes), rev: made.rev, meta: made.meta };
   }
 
   async function handleAddFonts(d: Record<string, unknown>): Promise<void> {
@@ -255,6 +303,17 @@ export function createHostBridge(deps: HostBridgeDeps) {
   async function saveNow(): Promise<{ ok: true } | { ok: false; reason: string }> {
     // 읽기 전용 문서는 저장 시도가 생기지 않는다(사용자 저장 경로의 최후 방어).
     if (view.readOnly) return { ok: false, reason: 'read-only' };
+    // 동시 편집 중이면 서버가 확정한 문서를 보낸다(요청 저장과 같다).
+    if (opened && deps.collab?.active()) {
+      const confirmed = syncedBytes();
+      if (!confirmed.ok) {
+        fail(failureText('save', 'export-failed'));
+        return { ok: false, reason: confirmed.reason };
+      }
+      deps.post({ type: `${PREFIX}:save`, name: confirmed.name, bytes: confirmed.buf, format: opened.format }, [confirmed.buf]);
+      await deps.markSaved(confirmed.name);
+      return { ok: true };
+    }
     let snap: SaveSnapshot;
     try {
       snap = deps.exportCurrent();
@@ -282,6 +341,8 @@ export function createHostBridge(deps: HostBridgeDeps) {
       if (typeof d.type !== 'string' || !d.type.startsWith(`${PREFIX}:`)) return;
       switch (d.type.slice(PREFIX.length + 1)) {
         case 'open':
+          // 동시 편집: 이 뒤에 온 collab-* 는 열기가 끝날 때까지 쥔다(열기는 앞 작업 뒤에 차례로 돈다).
+          deps.collab?.opening();
           void enqueue(() => handleOpen(d));
           break;
         case 'request-bytes':
@@ -295,6 +356,7 @@ export function createHostBridge(deps: HostBridgeDeps) {
           void enqueue(() => handleGoto(d));
           break;
         default:
+          if (d.type.startsWith(`${PREFIX}:collab-`)) deps.collab?.handle(d);
           break;
       }
     },
