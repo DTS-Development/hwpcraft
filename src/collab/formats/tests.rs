@@ -286,3 +286,40 @@ fn a_missing_value_is_an_error() {
     let e = intern(&mut b.document, &reg, "bf.x", 0, &mut added).unwrap_err();
     assert!(e.contains("bin.ff"), "{e}");
 }
+
+/// 셈하는 리졸버: 바이트를 몇 번 풀었는지 센다.
+#[derive(Debug)]
+struct Counting(std::sync::atomic::AtomicUsize);
+
+impl crate::model::bin_data::BinDataResolver for Counting {
+    fn resolve(&self, _key: &str) -> Vec<u8> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        vec![1, 2, 3]
+    }
+}
+
+/// 지연 그림 바이트는 `Keys`를 새로 만들어도 다시 풀어 해시하지 않는다. 리졸버가 바뀌면 다시 잰다.
+#[test]
+fn a_lazy_picture_is_hashed_once_across_keys() {
+    use crate::model::bin_data::{BinDataBytes, BinDataContent};
+    let r = std::sync::Arc::new(Counting(Default::default()));
+    let content = |r: &std::sync::Arc<Counting>| BinDataContent {
+        id: 1,
+        data: BinDataBytes::Lazy { resolver: r.clone(), key: "BIN0001".into() },
+        extension: "png".into(),
+    };
+    let info = crate::model::document::DocInfo::default();
+    let bins = vec![content(&r)];
+    let first = Keys::of(&info, &bins).bin_ref(1);
+    for _ in 0..3 {
+        assert_eq!(Keys::of(&info, &bins).bin_ref(1), first);
+    }
+    assert_eq!(r.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // 같은 바이트의 다른 리졸버는 따로 잰다(값은 같다).
+    let r2 = std::sync::Arc::new(Counting(Default::default()));
+    assert_eq!(Keys::of(&info, &[content(&r2)]).bin_ref(1), first);
+    assert_eq!(r2.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // 이미 메모리에 있는 바이트는 같은 열쇠를 낸다.
+    let loaded = BinDataContent { id: 1, data: BinDataBytes::Loaded(vec![1, 2, 3]), extension: "png".into() };
+    assert_eq!(Keys::of(&info, &[loaded]).bin_ref(1), first);
+}

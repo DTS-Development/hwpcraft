@@ -19,7 +19,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use super::story::Formats;
-use crate::model::bin_data::BinDataContent;
+use crate::model::bin_data::{BinDataBytes, BinDataContent, BinDataResolver};
 use crate::model::document::{DocInfo, Document};
 use crate::model::style::{
     BorderFill, Bullet, CharShape, Font, HeadType, Numbering, ParaShape, Style, TabDef,
@@ -104,6 +104,49 @@ fn ser<T: serde::Serialize>(item: &T) -> Map<String, Value> {
     }
 }
 
+thread_local! {
+    /// 지연 그림 바이트의 해시 열쇠: (리졸버 주소, 항목 키, 확장자) -> (리졸버 약한 참조, 열쇠). `Keys`는 잡을
+    /// 때마다 새로 만들므로, 그림 바이트 전체를 풀고 해시하는 일을 여기서 한 번만 한다. 약한 참조는 리졸버
+    /// 할당을 놓지 않아 주소가 다른 리졸버에 다시 쓰이지 않는다(내용은 놓으므로 컨테이너를 붙잡지 않는다).
+    static BIN_HASH: RefCell<HashMap<(usize, String, String), (std::sync::Weak<dyn BinDataResolver>, Value)>> =
+        RefCell::new(HashMap::new());
+}
+
+/// 그림 자료 하나의 바이트 해시 열쇠(`bin.<확장자+바이트 blake3 앞 32자>`).
+fn bin_hash(c: &BinDataContent) -> Value {
+    let hash = |data: &[u8]| {
+        let mut h = blake3::Hasher::new();
+        h.update(c.extension.as_bytes());
+        h.update(&[0]);
+        h.update(data);
+        json!(format!("bin.{}", &h.finalize().to_hex()[..32]))
+    };
+    let (resolver, key) = match &c.data {
+        // 이미 메모리에 있는 바이트는 복사하지 않고 해시한다.
+        BinDataBytes::Loaded(v) => return hash(v),
+        BinDataBytes::Lazy { resolver, key } => (resolver, key),
+    };
+    let id = (std::sync::Arc::as_ptr(resolver) as *const () as usize, key.clone(), c.extension.clone());
+    let hit = BIN_HASH.with(|m| {
+        m.borrow()
+            .get(&id)
+            .filter(|(w, _)| w.upgrade().is_some_and(|r| std::sync::Arc::ptr_eq(&r, resolver)))
+            .map(|(_, v)| v.clone())
+    });
+    if let Some(v) = hit {
+        return v;
+    }
+    let v = hash(&c.data.load_shared());
+    BIN_HASH.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() >= 4096 {
+            m.retain(|_, (w, _)| w.strong_count() > 0);
+        }
+        m.insert(id, (std::sync::Arc::downgrade(resolver), v.clone()));
+    });
+    v
+}
+
 /// 문서 서식표의 번호 <-> 열쇠. 만든 뒤 서식표가 바뀌면 새로 만든다(번호 기준 기억을 오래 들고 있지 않는다).
 pub struct Keys<'a> {
     info: &'a DocInfo,
@@ -141,15 +184,7 @@ impl<'a> Keys<'a> {
             return v.clone();
         }
         let v = match crate::model::bin_data::content_index(self.bins, id) {
-            Some(i) => {
-                let c = &self.bins[i];
-                let data = c.data.load_shared();
-                let mut h = blake3::Hasher::new();
-                h.update(c.extension.as_bytes());
-                h.update(&[0]);
-                h.update(&data);
-                json!(format!("bin.{}", &h.finalize().to_hex()[..32]))
-            }
+            Some(i) => bin_hash(&self.bins[i]),
             None => json!(id),
         };
         self.memo.borrow_mut().bins.insert(id, v.clone());
