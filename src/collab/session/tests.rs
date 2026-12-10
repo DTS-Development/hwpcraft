@@ -2146,12 +2146,14 @@ fn a_received_edit_keeps_the_senders_line_positions() {
 }
 
 /// 큰 문서에서 키 하나(잡기·보내기)와 받은 변경 하나(반영·맞춤)에 드는 시간. 숫자는 메모(sim-impl-hwp.md)에 적는다.
+/// 서식표가 큰 문서(글자 모양 약 2,000개)와 200행 표 하나를 넣어, 표 칸 받기·손댄 큰 표 뒤 키·한 메시지에 변경
+/// 여럿·보기 전용 받기·HWPX 저장을 함께 잰다.
 /// `cargo test --release -p rhwp --lib big_document_timing -- --ignored --nocapture`
 #[test]
 #[ignore]
 fn big_document_timing() {
-    use std::time::Instant;
-    let (paras, tables, pics) = (3000usize, 30usize, 40usize);
+    use std::time::{Duration, Instant};
+    let (paras, tables, pics, shapes) = (3000usize, 30usize, 40usize, 2000usize);
     let build = || {
         let mut core = DocumentCore::new_empty();
         core.create_blank_document_native().unwrap();
@@ -2161,9 +2163,15 @@ fn big_document_timing() {
             core.insert_text_native(0, i, 0, &line).unwrap();
             core.split_paragraph_native(0, i, line.chars().count(), None).unwrap();
         }
+        // 오래 고친 공문서처럼 글자 모양이 많다(문단마다 다른 크기).
+        for i in 0..shapes {
+            core.apply_char_format_native(0, i, 0, 3, &format!(r#"{{"fontSize":{}}}"#, 900 + i)).unwrap();
+        }
         for k in 0..tables {
             core.create_table_native(0, 10 + k * 90, 0, 3, 3).unwrap();
         }
+        // 큰 표 하나(200행).
+        core.create_table_native(0, 2500, 0, 200, 3).unwrap();
         let mut seed = 11u32;
         for k in 0..pics {
             let img = image::RgbImage::from_fn(160, 160, |_, _| {
@@ -2180,20 +2188,46 @@ fn big_document_timing() {
         // 저장본으로 연 문서처럼(그림은 지연 바이트).
         DocumentCore::from_bytes(&core.export_hwp_native().unwrap()).unwrap()
     };
+    // 본문 표들(문단, 컨트롤, 행 수).
+    let tables_of = |core: &DocumentCore| -> Vec<(usize, usize, u16)> {
+        let mut out = Vec::new();
+        for (pi, p) in core.document.sections[0].paragraphs.iter().enumerate() {
+            for (ci, c) in p.controls.iter().enumerate() {
+                if let crate::model::control::Control::Table(t) = c {
+                    out.push((pi, ci, t.row_count));
+                }
+            }
+        }
+        out
+    };
+    let mid = |v: &mut Vec<Duration>| -> String {
+        v.sort();
+        format!("가운데 {:?} (최소 {:?}, 최대 {:?})", v[v.len() / 2], v[0], v[v.len() - 1])
+    };
     let t = Instant::now();
     let base = build();
     let bytes = base.export_hwp_native().unwrap();
-    eprintln!("문서: {}쪽, {}KiB, 만들기 {:?}", base.page_count(), bytes.len() / 1024, t.elapsed());
+    eprintln!(
+        "문서: {}쪽, {}KiB, 글자 모양 {}개, 만들기 {:?}",
+        base.page_count(),
+        bytes.len() / 1024,
+        base.document.doc_info.char_shapes.len(),
+        t.elapsed()
+    );
     let t = Instant::now();
     let mut a = peer(DocumentCore::from_bytes(&bytes).unwrap(), 0, &Value::Null, false);
     eprintln!("세션 시작: {:?}", t.elapsed());
     let mut b = peer(DocumentCore::from_bytes(&bytes).unwrap(), 0, &Value::Null, false);
+    let mut v = peer(DocumentCore::from_bytes(&bytes).unwrap(), 0, &Value::Null, true);
     lease(&mut a, 10_000);
     lease(&mut b, 20_000);
-    let mut hub = Hub::new(2);
+    let mut hub = Hub::new(3);
+    let big = *tables_of(&a.core).iter().find(|t| t.2 == 200).unwrap();
+    let small = tables_of(&a.core)[0];
+
+    // 1. 본문 키 하나 → 받기(전과 같은 경우).
     let (mut typed, mut keys, mut applies) = (Vec::new(), Vec::new(), Vec::new());
     for i in 0..7 {
-        // 편집기 자체(글 넣기·다시 흘리기)와 동시 편집 잡기를 따로 잰다.
         let t = Instant::now();
         a.core.insert_text_native(0, 1500, i, "가").unwrap();
         typed.push(t.elapsed());
@@ -2206,13 +2240,103 @@ fn big_document_timing() {
         applies.push(t.elapsed());
         assert!(!b.s.resyncing());
         hub.deliver(0, &mut a);
+        hub.deliver(2, &mut v);
     }
-    typed.sort();
-    keys.sort();
-    applies.sort();
-    eprintln!("편집기 글 넣기: 가운데 {:?} (최소 {:?}, 최대 {:?})", typed[3], typed[0], typed[6]);
-    eprintln!("키 하나 잡기: 가운데 {:?} (최소 {:?}, 최대 {:?})", keys[3], keys[0], keys[6]);
-    eprintln!("받은 변경 하나: 가운데 {:?} (최소 {:?}, 최대 {:?})", applies[3], applies[0], applies[6]);
+    eprintln!("편집기 글 넣기: {}", mid(&mut typed));
+    eprintln!("키 하나 잡기: {}", mid(&mut keys));
+    eprintln!("받은 변경 하나: {}", mid(&mut applies));
+
+    // 2. 표 칸 글 하나 → 받기(작은 표 첫 칸, 200행 표 가운데 칸). C1.
+    for (name, (pi, ci, rows)) in [("3×3 표", small), ("200행 표", big)] {
+        let cell = (rows as usize / 2) * 3;
+        let (mut keys, mut applies) = (Vec::new(), Vec::new());
+        for i in 0..7 {
+            a.core.insert_text_in_cell_native(0, pi, ci, cell, 0, i, "가").unwrap();
+            let t = Instant::now();
+            assert_eq!(a.s.edited(&mut a.core, true, 0.0), Edited::Sent);
+            keys.push(t.elapsed());
+            hub.collect(0, &mut a);
+            let t = Instant::now();
+            hub.deliver(1, &mut b);
+            applies.push(t.elapsed());
+            assert!(!b.s.resyncing());
+            hub.deliver(0, &mut a);
+            hub.deliver(2, &mut v);
+        }
+        eprintln!("{name} 칸 키 하나 잡기: {}", mid(&mut keys));
+        eprintln!("{name} 칸 받은 변경 하나: {}", mid(&mut applies));
+    }
+
+    // 3. 200행 표를 손댄 뒤 본문 키 하나(받은 쪽 b도 그 표를 다시 흘렸다). W1.
+    let mut keys = Vec::new();
+    for i in 0..7 {
+        b.core.insert_text_native(0, 1600, i, "나").unwrap();
+        let t = Instant::now();
+        assert_eq!(b.s.edited(&mut b.core, true, 0.0), Edited::Sent);
+        keys.push(t.elapsed());
+        hub.collect(1, &mut b);
+        hub.deliver(0, &mut a);
+        hub.deliver(1, &mut b);
+        hub.deliver(2, &mut v);
+    }
+    eprintln!("큰 표 손댄 뒤 본문 키 하나 잡기(받은 쪽): {}", mid(&mut keys));
+
+    // 4. 한 메시지에 변경 5개. W3.
+    let mut applies = Vec::new();
+    for round in 0..3 {
+        for i in 0..5 {
+            a.core.insert_text_native(0, 1700 + round, i, "다").unwrap();
+            assert_eq!(a.s.edited(&mut a.core, false, 0.0), Edited::Sent);
+            hub.collect(0, &mut a);
+            hub.deliver(0, &mut a);
+        }
+        let t = Instant::now();
+        hub.deliver(1, &mut b);
+        applies.push(t.elapsed());
+        assert!(!b.s.resyncing());
+        hub.deliver(2, &mut v);
+    }
+    eprintln!("변경 5개 한 메시지 받기: {}", mid(&mut applies));
+
+    // 5. 보기 전용: 칸 안 줄이 늘어 표 높이가 바뀌는 입력을 받기. W3.
+    let mut applies = Vec::new();
+    let (pi, ci, _) = small;
+    let mut fixes = 0;
+    for i in 0..7 {
+        a.core.insert_text_in_cell_native(0, pi, ci, 4, 0, 0, &format!("{i} 칸 안에서 줄이 늘어나는 긴 글입니다. ").repeat(4)).unwrap();
+        assert_eq!(a.s.edited(&mut a.core, false, 0.0), Edited::Sent);
+        hub.collect(0, &mut a);
+        hub.deliver(0, &mut a);
+        hub.deliver(1, &mut b);
+        let t = Instant::now();
+        hub.deliver(2, &mut v);
+        applies.push(t.elapsed());
+        assert!(!v.s.resyncing());
+        fixes += usize::from(v.s.view_fix);
+    }
+    eprintln!("보기 전용 받기(칸 높이 바뀜): {} (맞춤 남음 {fixes}/7)", mid(&mut applies));
+
+    // 6. HWPX 저장 한 번(미확정 편집 하나 있음 / 없음). S1.
+    let hx = base.export_hwpx_native().unwrap();
+    let mut h = peer(DocumentCore::from_bytes(&hx).unwrap(), 0, &Value::Null, false);
+    lease(&mut h, 30_000);
+    let mut saves = Vec::new();
+    for _ in 0..3 {
+        let t = Instant::now();
+        let (_, meta, _, _) = h.s.snapshot(&h.core, true).unwrap();
+        saves.push(t.elapsed());
+        assert!(serde_json::to_vec(&meta).unwrap().len() <= crate::collab::hidden::META_LIMIT);
+    }
+    eprintln!("HWPX 저장(미확정 없음): {}", mid(&mut saves));
+    h.core.insert_text_native(0, 1500, 0, "라").unwrap();
+    h.s.edited(&mut h.core, false, 0.0);
+    let mut saves = Vec::new();
+    for _ in 0..3 {
+        let t = Instant::now();
+        h.s.snapshot(&h.core, true).unwrap();
+        saves.push(t.elapsed());
+    }
+    eprintln!("HWPX 저장(미확정 하나): {}", mid(&mut saves));
 }
 
 // ───── 보이는 차이(meta hidden.show) ─────
