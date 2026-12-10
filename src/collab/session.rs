@@ -257,6 +257,8 @@ impl Session {
         };
         self.st = st;
         self.touched = true;
+        // 새 저장본에서 시작한다: 보기 전용 맞춤은 아래 settle이 다시 정한다.
+        self.view_fix = false;
         if fits && !mine.is_empty() && !self.read_only {
             self.sc.local_edit(mine);
         }

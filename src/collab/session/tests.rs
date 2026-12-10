@@ -1222,6 +1222,18 @@ fn two_delete_the_same_memo_and_both_undo() {
     }
 }
 
+/// 다시 열기(reset)는 새 저장본에서 시작한다: 전에 상태에만 둔 보기 전용 맞춤 표시는 지운다(core S2).
+#[test]
+fn a_reset_forgets_the_view_only_fix() {
+    let mut core = mixed_doc();
+    let bytes = core.export_hwp_native().unwrap();
+    let mut s = Session::start(&mut core, 0, Some(0), &Value::Null, true).unwrap();
+    s.view_fix = true;
+    let mut again = DocumentCore::from_bytes(&bytes).unwrap();
+    s.reset(&mut again, 0, Some(0), &Value::Null).unwrap();
+    assert!(!s.view_fix);
+}
+
 #[test]
 fn a_late_joiner_with_hidden_state_follows_merge_split_and_row_undo() {
     let (mut w, mut peers) = group(2, crate::collab::table::tests::table_doc);
