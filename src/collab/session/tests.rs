@@ -1811,6 +1811,46 @@ fn a_hostile_change_is_refused_without_a_panic() {
     }
 }
 
+/// 깊이 상한은 받은 묶음 하나가 아니라 문서 전체 깊이로 센다: 묶음마다 상한 아래로 나눠 보내도 쌓인 깊이가
+/// 상한을 넘으면 받지 않는다(sec W2).
+#[test]
+fn nesting_split_over_batches_is_still_limited() {
+    let mut p = peer(crate::collab::table::tests::table_doc(), 0, &Value::Null, false);
+    let id = |i: u64| 900_000_000 + i;
+    // 묶음 하나에 `step`겹씩, 앞 묶음의 가장 안쪽 표 칸에 이어 담는다.
+    let step = 8u64;
+    let mut refused = false;
+    // 베낄 표는 처음 문서의 표(앞 묶음이 본문 앞에 넣은 사슬이 아니라).
+    let (embed, tid) = table_embed(&p.s.st);
+    for batch in 0..6u64 {
+        let st = p.s.st.clone();
+        let mut e = st.clone();
+        let from = batch * step;
+        for i in from..from + step {
+            copy_table(&mut e, tid, id(i), (i + 1) * 10_000_000);
+        }
+        for i in from..from + step - 1 {
+            let key = first_cell(&e, id(i));
+            let d = with_table(&e.story(&key), &embed, id(i + 1));
+            e.text.0.insert(key, d);
+        }
+        let outer = if batch == 0 { body_key(st.seq_ids(SECS)[0]) } else { first_cell(&e, id(from - 1)) };
+        let d = with_table(&e.story(&outer), &embed, id(from));
+        e.text.0.insert(outer, d);
+        let out = hostile(&mut p, &state_diff(&st, &e));
+        if p.s.resyncing() {
+            assert!(batch > 0, "첫 묶음({step}겹)은 받는다: {out:?}");
+            assert!(
+                out.iter().any(|m| m["reason"].as_str().unwrap_or("").contains("겹보다 깊게")),
+                "{out:?}"
+            );
+            refused = true;
+            break;
+        }
+    }
+    assert!(refused, "묶음으로 나눠도 {MAX_NEST}겹을 넘기면 받지 않는다");
+}
+
 /// 지운 행에만 쓰인 새 글자 모양은 저장본 서식표에 없다. 그 모양을 한 번도 문서에 넣지 않은 쪽(행을 지운 쪽)이
 /// 저장해도 숨은 자료가 `k:`를 실어, 늦게 온 쪽이 행 되돌리기를 받을 때 서식을 찾는다.
 #[test]

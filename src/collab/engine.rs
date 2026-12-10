@@ -20,7 +20,7 @@ use super::section::{put_section, sec_of, sec_props, sec_reg, sec_refs, sec_valu
 use super::state::{text_op, HwpDoc, HwpOp, IdGen, KeyedSeq};
 use super::story::{obj_ids, obj_kinds, obj_order, paras_to_delta, K_CHAR, K_PARA};
 use super::table::{
-    capture_tables, cell_key, cell_story, check_size, obj_keys, table_keys, table_of, Layout, Project,
+    capture_tables, cell_key, cell_story, check_nest, check_size, obj_keys, table_keys, table_of, Layout, Project,
 };
 use crate::document_core::DocumentCore;
 use crate::model::control::Control;
@@ -572,6 +572,15 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
         fresh.extend(built);
         made.extend(built_objs);
         refresh(core, si, changed);
+    }
+    // 개체를 담는 글이나 행·열(숨은 칸이 다시 보임)을 받았으면 문서 전체 깊이를 다시 잰다(묶음을 나눠 깊게 쌓기).
+    let nests = ops.iter().any(|op| match op {
+        HwpOp::Text(t) => !obj_ids(&t.delta).is_empty(),
+        HwpOp::Seq(s) => matches!(s.op, SeqOp::Ins { .. }) && (s.key.starts_with("rows:") || s.key.starts_with("cols:")),
+        HwpOp::Reg(_) => false,
+    });
+    if nests {
+        check_nest(st)?;
     }
     if !(touched.is_empty()
         && fresh.is_empty()

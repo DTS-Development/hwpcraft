@@ -767,6 +767,36 @@ pub fn check_size(st: &HwpDoc, key: &str) -> Result<(), String> {
 /// 개체를 제 안에 담거나(고리) 끝없이 담으면 이 깊이에서 받지 않는다.
 pub const MAX_NEST: usize = 32;
 
+/// 상태 전체에서 본문부터 개체가 몇 겹 담겼는지 재어 [`MAX_NEST`]를 넘으면 거절한다. `make_obj`의 깊이는 받은
+/// 묶음 하나 안에서만 세므로, 묶음을 나눠 이미 있는 그릇 안에 이어 담으면 그것만으로는 막지 못한다.
+pub fn check_nest(st: &HwpDoc) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    let mut todo: Vec<(String, usize)> =
+        st.seq_ids(super::engine::SECS).into_iter().map(|sid| (super::engine::body_key(sid), 0)).collect();
+    while let Some((key, depth)) = todo.pop() {
+        for (id, kind) in obj_kinds(&st.story(&key)) {
+            if !seen.insert(id) {
+                continue;
+            }
+            let d = depth + 1;
+            if d > MAX_NEST {
+                return Err(format!("개체가 {MAX_NEST}겹보다 깊게 담겼다"));
+            }
+            let pre = super::object::inner_key(id, "");
+            todo.extend(
+                st.text.0.range(pre.clone()..).map(|(k, _)| k).take_while(|k| k.starts_with(&pre)).map(|k| (k.clone(), d)),
+            );
+            if kind == "tbl" {
+                let lay = Layout::of(st, id);
+                for &(y, x, _, _) in &lay.anchors {
+                    todo.push((cell_key(lay.rows[y], lay.cols[x]), d));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 표(속 표 포함)를 문서에 풀 때 필요한 서식 열쇠.
 pub fn table_keys(st: &HwpDoc, tid: u64, keys: &Keys, out: &mut BTreeSet<String>) {
     table_keys_in(st, tid, keys, out, &mut BTreeSet::new());
