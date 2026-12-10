@@ -1453,9 +1453,18 @@ fn a_tampered_hidden_meta_is_refused_whole() {
         h["ops"] = wire_out(&ops);
         h
     };
+    // 숨은 표 행 하나에 방 id 범위 밖 id: 연 쪽의 임대 청을 막는다(sec W3).
+    let far_id = {
+        let op = HwpOp::Seq(KeyedSeq { key: "rows:900001".into(), op: SeqOp::Ins { i: 0, id: 1 << 60, v: json!({}) } });
+        let mut h = h.clone();
+        h["n"] = json!(1 + h["bins"].as_array().map_or(0, Vec::len));
+        h["ops"] = wire_out(&[op]);
+        h
+    };
     let cases: Vec<(&str, Value, &str)> = vec![
         ("객체가 아님", json!("x"), "객체가 아니다"),
         ("큰 숨은 표", huge_table, "너무 크다"),
+        ("방 밖 id", far_id, "방 밖 id"),
         ("쓰는 서식 지우기", used_format, "쓰는 서식"),
         ("배열 hidden(옛 꼴)", h["ops"].clone(), "객체가 아니다"),
         ("n 없음", { let mut h = h.clone(); h.as_object_mut().unwrap().remove("n"); h }, "n이 없다"),
@@ -1709,6 +1718,8 @@ fn a_bad_id_table_is_refused() {
         ("겹침", { let mut t = ids.clone(); t[1] = t[0]; t }),
         ("0", { let mut t = ids.clone(); t[0] = 0; t }),
         ("너무 큼", { let mut t = ids.clone(); t[0] = u64::MAX / 2; t }),
+        // 방 id(u32)도 `SCRATCH_IDS + 번호`도 아닌 큰 id: 늦게 온 쪽의 임대 청(minFrom)을 막는다(sec W3).
+        ("방 밖 id", { let mut t = ids.clone(); t[0] = 1 << 50; t }),
     ] {
         let mut m = meta.clone();
         m["ids"] = serde_json::json!(bad);

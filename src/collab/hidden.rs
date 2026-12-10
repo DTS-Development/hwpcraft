@@ -29,7 +29,9 @@ use super::object::{bin_reg, bin_value, inner_key, inner_owner};
 use super::section::SEC_PREFIX;
 use super::session::{state_diff, wire_in, wire_out};
 use super::state::{HwpDoc, HwpOp};
-use super::story::obj_kinds;
+use super::story::{obj_ids, obj_kinds};
+use super::session::room_id;
+use craft_collab_ot::seq::SeqOp;
 use super::table::{cell_key, cell_prop, Layout};
 use crate::model::table::Cell;
 
@@ -176,6 +178,20 @@ pub fn overlay(st: &mut HwpDoc, keys: &Keys, hidden: &Value) -> Result<Laid, Str
             .ok_or_else(|| format!("hidden.bins 열쇠 꼴: {b}"))?;
         if !bin_keys.insert(k.to_string()) {
             return Err(format!("hidden.bins에 같은 열쇠가 두 번: {k}"));
+        }
+    }
+    // 숨은 자료와 보이는 차이는 확정 상태의 id만 쓴다(방 id): 큰 id는 연 쪽의 임대 청(minFrom)을 막는다.
+    for op in ops.iter().chain(&show) {
+        let far = match op {
+            HwpOp::Seq(s) => match &s.op {
+                SeqOp::Ins { id, .. } => !room_id(*id),
+                _ => false,
+            },
+            HwpOp::Text(t) => obj_ids(&t.delta).into_iter().any(|id| !room_id(id)),
+            HwpOp::Reg(_) => false,
+        };
+        if far {
+            return Err(format!("hidden이 방 밖 id를 쓴다: {}", op_key(op)));
         }
     }
     // 사본에 얹어 보고, 보이는 자료를 바꾸지 않았는지 본다.

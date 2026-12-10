@@ -847,15 +847,21 @@ fn open_ids(core: &mut DocumentCore, meta: &Value) -> Result<HwpDoc, String> {
                 .map(|v| v.as_u64().ok_or("meta.ids에 수가 아닌 값"))
                 .collect::<Result<_, _>>()?;
             // 같은 id가 두 번이면 두 원소가 한 id를 갖고, 터무니없이 큰 id는 임대(minFrom)를 막는다. 쓰는 쪽
-            // (`id_table`)은 방 id 또는 `SCRATCH_IDS + 번호`만 쓴다.
+            // (`id_table`)은 방 id(u32 안, 서버 임대) 또는 `SCRATCH_IDS + 번호`만 쓴다.
             let mut seen = std::collections::HashSet::with_capacity(t.len());
-            if t.iter().any(|&id| id == 0 || id > SCRATCH_IDS + t.len() as u64 || !seen.insert(id)) {
+            let ok = |id: u64| room_id(id) || (id > SCRATCH_IDS && id <= SCRATCH_IDS + t.len() as u64);
+            if t.iter().any(|&id| !ok(id) || !seen.insert(id)) {
                 return Err("저장본 meta.ids가 잘못됐다(0·겹침·범위 밖 id)".into());
             }
             open_state(core, &mut TableIds(t.iter()))
         }
         None => open_state(core, &mut Counter(0)),
     }
+}
+
+/// 방이 쓰는 id인가(0이 아니고 u32 안): 처음 연 쪽 번호와 서버 임대 구간은 u32를 넘지 않는다.
+pub(crate) fn room_id(id: u64) -> bool {
+    id != 0 && id <= u64::from(u32::MAX)
 }
 
 /// 상태가 쓰는 가장 큰 id(구역·개체·행·열). 임대를 청할 때 `minFrom`.
