@@ -1107,6 +1107,52 @@ fn two_delete_the_same_row_and_both_undo() {
     }
 }
 
+fn memo_ids(core: &DocumentCore) -> Vec<u32> {
+    use crate::model::control::{Control, FieldType};
+    core.document.sections[0]
+        .paragraphs
+        .iter()
+        .flat_map(|p| &p.controls)
+        .filter_map(|c| match c {
+            Control::Field(f) if f.field_type == FieldType::Memo => Some(f.field_id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 둘이 같은 메모를 지우고, 한쪽 되돌리기를 받은 뒤 다른 쪽도 되돌린다: 메모는 한 번만 돌아온다(내 되돌림이 이미
+/// 있는 개체를 다시 넣지 않는다, 혼합 퍼즈 seed 0·1).
+#[test]
+fn two_delete_the_same_memo_and_both_undo() {
+    for apart in [true] {
+        let (mut w, mut peers) = group(3, mixed_doc);
+        let id = memo_ids(&peers[0].core)[0];
+        for c in 0..2 {
+            act(&mut w, c, &mut peers[c], |d| {
+                d.remove_memo(id).unwrap();
+            });
+        }
+        sync(&mut w, &mut peers, 3);
+        assert!(memo_ids(&peers[0].core).is_empty());
+        undo_now(&mut w, 0, &mut peers[0], false);
+        if apart {
+            sync(&mut w, &mut peers, 3);
+        }
+        undo_now(&mut w, 1, &mut peers[1], false);
+        // 겹친 것을 받기 전에 0번이 메모 글을 두 번 고친다.
+        for text in ["고친 메모", "가\n나"] {
+            let id = memo_ids(&peers[0].core)[0];
+            act(&mut w, 0, &mut peers[0], |d| {
+                d.set_memo_text(id, text).unwrap();
+            });
+        }
+        sync(&mut w, &mut peers, 3);
+        for (c, p) in peers.iter().enumerate() {
+            assert_eq!(memo_ids(&p.core).len(), 1, "apart {apart}: {c}번 메모가 한 번만 돌아온다");
+        }
+    }
+}
+
 #[test]
 fn a_late_joiner_with_hidden_state_follows_merge_split_and_row_undo() {
     let (mut w, mut peers) = group(2, crate::collab::table::tests::table_doc);
