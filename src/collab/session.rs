@@ -15,6 +15,7 @@ use craft_collab_ot::client::{Entry, SyncClient};
 use craft_collab_ot::core::{transform_seq, Doc, Invert};
 use craft_collab_ot::reg::RegOp;
 use craft_collab_ot::seq::SeqOp;
+use craft_collab_ot::text::{Delta, Insert, Op as DOp};
 use serde_json::{json, Value};
 
 use super::cursor::{shift, Pos};
@@ -492,6 +493,7 @@ impl Session {
             return;
         };
         let mut applied = false;
+        let mut moved = false;
         for c in changes {
             let rev = c.get("rev").and_then(Value::as_u64);
             let ops = c.pointer("/data/ops").cloned().and_then(wire_in);
@@ -517,6 +519,7 @@ impl Session {
                     return self.resync(&format!("확정 상태에 반영하지 못했다: {err}"));
                 }
             }
+            moved |= !r.confirmed.is_empty();
             if r.local.is_empty() {
                 continue;
             }
@@ -528,6 +531,12 @@ impl Session {
             self.hist.rebase(&r.local);
             applied = true;
         }
+        if moved {
+            match self.drop_dup_objs(core) {
+                Ok(fixed) => applied |= fixed,
+                Err(err) => return self.resync(&err),
+            }
+        }
         // 반영 뒤 저장본 맞춤은 묶음 끝에 한 번(문서 전체를 잡는다): 모든 쪽이 같은 값을 낸다. 내 편집이 아니니
         // 되돌리기 목록은 그 위로 옮긴다.
         if applied {
@@ -538,6 +547,26 @@ impl Session {
         if let Some(f) = m.get("floor").and_then(Value::as_u64) {
             self.sc.set_floor(f);
         }
+    }
+
+    /// 둘이 같은 개체를 함께 지운 뒤 함께 되돌리는 등 동시에 같은 개체를 다시 넣으면, 글 embed는 id로 같은 것을
+    /// 가리지 않아 확정 상태에 한 개체가 두 자리에 생긴다. 확정 상태에서 뒤 자리를 지우는 op를 정해(모든 쪽이 같은
+    /// 확정 상태에서 같은 op를 낸다 — 동시에 낸 같은 지우기는 서버에서 하나로 합쳐진다) 내 미확정 편집 위로 옮겨
+    /// 반영하고 보낸다. 보기 전용은 보내지 못하니 남이 보낸 것을 기다린다. 반영했으면 `true`.
+    fn drop_dup_objs(&mut self, core: &mut DocumentCore) -> Result<bool, String> {
+        if self.read_only {
+            return Ok(false);
+        }
+        let fix = dup_obj_fix(&self.confirmed);
+        if fix.is_empty() {
+            return Ok(false);
+        }
+        let (local, _) = transform_seq(&fix, &self.sc.pending(), false);
+        apply_remote(&mut self.st, core, &local).map_err(|e| format!("겹친 개체를 지우지 못했다: {e}"))?;
+        shift(&mut self.tracked, &local);
+        self.hist.rebase(&local);
+        self.sc.local_edit(local);
+        Ok(true)
     }
 
     /// 반영 뒤 맞춤을 잡아 보낸다(보기 전용은 상태에만).
@@ -913,6 +942,32 @@ fn pair_ids(live: &HwpDoc, fresh: &HwpDoc) -> BTreeMap<u64, u64> {
         }
     }
     map
+}
+
+/// 글 스토리들(열쇠 순서, 앞에서부터)에서 이미 나온 개체 embed를 지우는 op 열. 겹침이 없으면 빈 열.
+fn dup_obj_fix(st: &HwpDoc) -> Vec<HwpOp> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (key, d) in &st.text.0 {
+        let mut fix = Delta::new();
+        let mut hit = false;
+        for op in d.ops() {
+            let id = match op {
+                DOp::Insert { ins: Insert::Embed(v), .. } => v.get("o").and_then(Value::as_u64),
+                _ => None,
+            };
+            if id.is_some_and(|id| !seen.insert(id)) {
+                fix.push(DOp::Delete(op.len()));
+                hit = true;
+            } else {
+                fix.push(DOp::Retain { n: op.len(), attrs: None });
+            }
+        }
+        if hit {
+            out.push(text_op(key, fix.chop()));
+        }
+    }
+    out
 }
 
 /// `from`을 `to`로 만드는 op 열(같은 id는 같은 것이라고 본다).

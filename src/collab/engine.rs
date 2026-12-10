@@ -852,9 +852,18 @@ fn sync_tables(
             building: Vec::new(),
         };
         let secs = st.seq_ids(SECS);
+        // 같은 개체가 두 자리에 있는 id(동시에 같은 개체를 다시 넣어 잠깐 생긴다. 받은 쪽이 뒤 자리를 지워 맞춘다).
+        let mut count: HashMap<u64, usize> = HashMap::new();
+        for d in st.text.0.values() {
+            for id in obj_ids(d) {
+                *count.entry(id).or_default() += 1;
+            }
+        }
+        let dups: BTreeSet<u64> = count.into_iter().filter(|(_, n)| *n > 1).map(|(id, _)| id).collect();
         let mut walk = Walk {
             pj: &mut pj,
             seen,
+            dups: &dups,
             reflow: &mut reflow,
             inner_reflow: &mut inner_reflow,
             body: &mut body,
@@ -935,6 +944,8 @@ fn sync_tables(
 struct Walk<'p, 'a> {
     pj: &'p mut Project<'a>,
     seen: &'p Seen<'p>,
+    /// 두 자리에 있는 개체 id. 그 그릇은 자리마다 따로 짓거나 고쳐져 받기 전 스토리와 맞지 않을 수 있다.
+    dups: &'p BTreeSet<u64>,
     reflow: &'p mut Vec<Reflow>,
     inner_reflow: &'p mut Vec<InnerReflow>,
     /// 다시 흘릴 본문 문단(구역, 문단).
@@ -1005,6 +1016,8 @@ impl Walk<'_, '_> {
             let after = cell_story(st, &key, keys);
             let empty = || paras_to_delta(&[Paragraph::new_empty()], keys, &mut |_, _, _| 0);
             let before = match self.pj.old_story.get(&key) {
+                // 겹친 개체는 이 자리 그릇의 지금 글에서 맞춘다(안 개체 id는 모르므로 안 개체는 다시 짓는다).
+                _ if self.dups.contains(&id) => Some(paras_to_delta(paras, keys, &mut |_, _, _| 0)),
                 _ if built => None,
                 Some(Some(d)) => Some(d.clone()),
                 Some(None) => Some(empty()),
