@@ -1234,6 +1234,35 @@ fn a_reset_forgets_the_view_only_fix() {
     assert!(!s.view_fix);
 }
 
+/// 겹친 개체 고침을 보내 두고 아직 확정되지 않았는데 다시 고침을 정하면, 미확정 고침 위로 옮긴 op는 아무것도
+/// 하지 않는다: 빈 변경을 보내지 않는다(core S4).
+#[test]
+fn a_dup_fix_already_sent_is_not_sent_again() {
+    let mut core = mixed_doc();
+    let mut s = Session::start(&mut core, 0, Some(0), &Value::Null, false).unwrap();
+    let body = first_body(&s.st);
+    let has_memo = |v: &Value| {
+        v["o"].as_u64().is_some_and(|id| s.st.text.0.contains_key(&crate::collab::object::inner_key(id, "memo")))
+    };
+    let embed = s
+        .st
+        .story(&body)
+        .ops()
+        .iter()
+        .find_map(|op| match op {
+            DOp::Insert { ins: Insert::Embed(v), .. } if has_memo(v) => Some(v.clone()),
+            _ => None,
+        })
+        .expect("메모 embed");
+    let dup = text_op(&body, Delta::new().insert_embed(embed, None));
+    apply_remote(&mut s.st, &mut core, std::slice::from_ref(&dup)).unwrap();
+    s.confirmed.apply(&dup).unwrap();
+    assert!(s.drop_dup_objs(&mut core).unwrap(), "처음에는 고친다");
+    let sent = s.sc.pending().len();
+    assert!(!s.drop_dup_objs(&mut core).unwrap(), "이미 보낸 고침은 다시 내지 않는다");
+    assert_eq!(s.sc.pending().len(), sent);
+}
+
 #[test]
 fn a_late_joiner_with_hidden_state_follows_merge_split_and_row_undo() {
     let (mut w, mut peers) = group(2, crate::collab::table::tests::table_doc);

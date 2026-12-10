@@ -577,7 +577,13 @@ impl Session {
         if fix.is_empty() {
             return Ok(false);
         }
-        let (local, _) = transform_seq(&fix, &self.sc.pending(), false);
+        let (mut local, _) = transform_seq(&fix, &self.sc.pending(), false);
+        // 이미 보낸(미확정) 고침 위로 옮기면 지울 것이 없다(retain만 남음): 빈 변경을 보내지 않는다.
+        let idle = |o: &DOp| matches!(o, DOp::Retain { attrs: None, .. });
+        local.retain(|op| !matches!(op, HwpOp::Text(t) if t.delta.ops().iter().all(idle)));
+        if local.is_empty() {
+            return Ok(false);
+        }
         apply_remote(&mut self.st, core, &local).map_err(|e| format!("겹친 개체를 지우지 못했다: {e}"))?;
         shift(&mut self.tracked, &local);
         self.hist.rebase(&local);
