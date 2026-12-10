@@ -605,6 +605,8 @@ fn test_merge_from_basic() {
     assert_eq!(merge_pos, 2); // 원래 "안녕"의 길이
     assert_eq!(para1.text, "안녕하세요");
     assert_eq!(para1.char_offsets, vec![0, 1, 2, 3, 4]);
+    // 같은 글자 모양을 이어 붙이면 구간을 나누지 않는다(ppm 포크: 동시 편집에서 받은 쪽이 지은 문단과 같게).
+    assert_eq!(para1.char_shapes.len(), 1);
 
     #[cfg(feature = "pdf-import")]
     {
