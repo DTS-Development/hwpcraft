@@ -56,6 +56,16 @@ impl DocumentCore {
         &self,
         storage: &S,
     ) -> Result<Vec<Option<u32>>, S::Error> {
+        self.grown_heights(storage, false)
+    }
+
+    /// `fresh`면 본문 표도 자식 표처럼 새로 잰다. 현재 측정 결과는 편집 세션에서 행마다 로드 때
+    /// 배분을 하한으로 두므로(`floor_rows_to_prev`), 행 합이 선언 높이보다 커서 부를 때마다 표가 자란다.
+    fn grown_heights<S: crate::storage::Storage>(
+        &self,
+        storage: &S,
+        fresh: bool,
+    ) -> Result<Vec<Option<u32>>, S::Error> {
         let mut out = storage.vec(0)?;
         let profile = self.effective_layout_profile();
         let measurer = HeightMeasurer::new(self.dpi)
@@ -72,23 +82,36 @@ impl DocumentCore {
                     let Control::Table(table) = control else {
                         continue;
                     };
-                    let content = self
-                        .measured_tables
-                        .get(section_idx)
-                        .and_then(|tables| {
-                            tables.iter().find(|m| {
-                                m.para_index == para_idx && m.control_index == control_idx
+                    let reflowed = || {
+                        has_reflowed_cell_text(table)
+                            || self.table_text_reflowed_path_exists(
+                                section_idx,
+                                para_idx,
+                                control_idx,
+                            )
+                    };
+                    let content = if fresh && reflowed() {
+                        let measured = measurer.measure_table_with_storage(
+                            table,
+                            para_idx,
+                            control_idx,
+                            &self.styles,
+                            storage,
+                        )?;
+                        Some(content_height(&measured, self.dpi))
+                    } else if fresh {
+                        None
+                    } else {
+                        self.measured_tables
+                            .get(section_idx)
+                            .and_then(|tables| {
+                                tables.iter().find(|m| {
+                                    m.para_index == para_idx && m.control_index == control_idx
+                                })
                             })
-                        })
-                        .filter(|_| {
-                            has_reflowed_cell_text(table)
-                                || self.table_text_reflowed_path_exists(
-                                    section_idx,
-                                    para_idx,
-                                    control_idx,
-                                )
-                        })
-                        .map(|m| content_height(m, self.dpi));
+                            .filter(|_| reflowed())
+                            .map(|m| content_height(m, self.dpi))
+                    };
                     storage.push(
                         &mut out,
                         content.and_then(|value| grown(table.common.height, value)),
@@ -220,8 +243,13 @@ impl DocumentCore {
         }
     }
 
+    /// 동시 편집 맞춤이라 본문 표도 새로 잰다: 참가자마다 다른 편집 이력(로드 때 행 배분)에 기대지 않고,
+    /// 다시 불러도 높이가 그대로다.
     pub(crate) fn settle_grown_table_heights(&mut self) {
-        let heights = self.grown_table_heights();
+        let heights = match self.grown_heights(&crate::storage::Unbounded, true) {
+            Ok(value) => value,
+            Err(never) => match never {},
+        };
         if heights.iter().all(Option::is_none) {
             return;
         }

@@ -936,7 +936,8 @@ fn mixed_edit(core: &mut DocumentCore, rng: &mut Rng) {
 fn session_fuzz_mixed_with_saves() {
     // 83: 저장본 서식표에만 있는 서식(`k:`)을 숨은 자료가 지우고, show를 반영한 뒤 다시 잡을 때 그 `k:`는 보지 않는다.
     // 114: 보기 전용이 혼자 잡은 맞춤을 편집하는 쪽이 보낸 같은 맞춤과 겹쳐 넣지 않는다.
-    for seed in (0..30).chain([83, 114]) {
+    // 120·128: 파일로 연 참가자의 표 높이 맞춤이 편집 이력(로드 때 행 배분)에 기대 부를 때마다 자라지 않는다.
+    for seed in (0..30).chain([83, 114, 120, 128]) {
         session_fuzz(seed..seed + 1, 4, 90, mixed_doc, mixed_edit);
     }
 }
