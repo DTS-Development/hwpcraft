@@ -2258,7 +2258,7 @@ fn a_show_that_cannot_reach_the_document_stops_the_start() {
     m["hidden"] = with_show(&meta["hidden"], &[odd]);
     let mut core = DocumentCore::from_bytes(&bytes).unwrap();
     let e = Session::start(&mut core, rev, Some(0), &m, false).err().expect("시작하지 않는다");
-    assert!(e.contains("보이는 차이를 반영하지 못했다"), "{e}");
+    assert!(e.starts_with(&format!("{}:", super::SHOW_FAILED)) && e.contains("보이는 차이를 반영하지 못했다"), "{e}");
 }
 
 /// 상태에는 들어가지만 문서가 다르게 담는 show: 반영한 뒤 다시 잡은 문서가 상태와 달라 시작하지 않는다(core W4).
@@ -2282,7 +2282,7 @@ fn a_show_the_document_holds_differently_stops_the_start() {
     let h = with_show(&json!({ "v": 2, "n": 0, "ops": [], "bins": [] }), &show);
     let mut late = DocumentCore::from_bytes(&bytes).unwrap();
     let e = Session::start(&mut late, 0, Some(0), &json!({ "hidden": h }), false).err().expect("시작하지 않는다");
-    assert!(e.contains("반영한 문서가 상태와 다르다"), "{e}");
+    assert!(e.starts_with(&format!("{}:", super::SHOW_FAILED)) && e.contains("반영한 문서가 상태와 다르다"), "{e}");
 }
 
 /// show를 모르는(형식 번호 전) 참가자는 개수가 맞지 않아 hidden 전체를 버린다: `n`은 show까지 센다.

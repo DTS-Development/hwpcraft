@@ -51,6 +51,11 @@ const SCRATCH_IDS: u64 = 1 << 52;
 /// 지금은 저장본을 만들 수 없으니 잠시 뒤 다시 하라는 오류(호스트 `busy`와 같은 말).
 pub const BUSY: &str = "busy";
 
+/// 저장본의 보이는 차이(hidden `show`)를 문서에 반영하지 못해 시작하지 못했다는 오류의 접두어(`show-failed: …`).
+/// 호스트는 이것을 보면 같은 바이트를 meta의 `hidden` 없이 다시 열어 시작한다(sec S1). Rust 쪽은 원래 바이트를
+/// 들고 있지 않아 스스로 다시 열 수 없다.
+pub const SHOW_FAILED: &str = "show-failed";
+
 /// 서버가 연결마다 준 id 구간들.
 #[derive(Clone, Debug, Default)]
 struct IdPool {
@@ -806,7 +811,7 @@ fn open_with(core: &mut DocumentCore, meta: &Value) -> Result<(HwpDoc, Vec<Strin
                         hidden::LOST_BINS, l.missing_bins
                     ));
                 }
-                land_show(&mut st, core, &l.show).map_err(|e| format!("저장본의 보이는 차이를 반영하지 못했다: {e}"))?;
+                land_show(&mut st, core, &l.show).map_err(|e| format!("{SHOW_FAILED}: 저장본의 보이는 차이를 반영하지 못했다: {e}"))?;
             }
             Err(e) => warns.push(format!("저장본 숨은 자료를 쓰지 않았다: {e}")),
         }
