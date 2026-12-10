@@ -73,7 +73,9 @@ pub fn collect(again: &HwpDoc, live: &HwpDoc, keys: &Keys) -> Carried {
         let k = op_key(&op);
         if k.starts_with(K_PREFIX) {
             // 서식 내용은 저장본 서식표에 없는 것(숨은 글만 쓰는 것)만 싣는다. 같은 열쇠는 같은 값이다.
-            if !again.reg.0.contains_key(k) && matches!(op, HwpOp::Reg(_)) {
+            // 저장본 서식표에만 있는 것(미확정 편집이 남긴 모양 등)은 지우기를 싣는다: 연 쪽이 그 `k:`를 가지면
+            // 같은 서식을 쓸 때 남도 가진 줄 알고 서식 내용을 보내지 않는다.
+            if matches!(op, HwpOp::Reg(_)) && (!again.reg.0.contains_key(k) || !live.reg.0.contains_key(k)) {
                 c.ops.push(op);
             }
             continue;
@@ -182,16 +184,28 @@ pub fn overlay(st: &mut HwpDoc, keys: &Keys, hidden: &Value) -> Result<Laid, Str
         next.apply(op).map_err(|e| format!("hidden op {}: {e}", op_key(op)))?;
     }
     let reach = Reach::of(st);
-    // 서식 내용은 저장본에 없는 열쇠만 더한다(있는 서식은 바꾸지 않는다).
+    // 서식 내용은 저장본에 없는 열쇠만 더하거나 있는 열쇠를 지운다(있는 서식 값은 바꾸지 않는다).
     let kept = |op: &HwpOp| {
         let k = op_key(op);
-        match k.strip_prefix(K_PREFIX) {
-            Some(_) => !st.reg.0.contains_key(k),
-            None => carry(k, st, &next, &reach) || default_cell_prop(k, st, &next, keys),
+        match (k.strip_prefix(K_PREFIX), op) {
+            (Some(_), HwpOp::Reg(r)) if r.value.is_none() => st.reg.0.contains_key(k),
+            (Some(_), _) => !st.reg.0.contains_key(k),
+            (None, _) => carry(k, st, &next, &reach) || default_cell_prop(k, st, &next, keys),
         }
     };
     if let Some(op) = ops.iter().find(|op| !kept(op)) {
         return Err(format!("hidden이 보이는 자료를 바꾼다: {}", op_key(op)));
+    }
+    // 지운 서식은 아무 데서도 쓰지 않아야 한다(쓰는 서식 내용을 지우면 받는 쪽이 풀지 못한다).
+    let dropped: BTreeSet<&str> = ops
+        .iter()
+        .filter_map(|op| match op {
+            HwpOp::Reg(r) if r.value.is_none() => r.key.strip_prefix(K_PREFIX),
+            _ => None,
+        })
+        .collect();
+    if let Some(k) = in_use(&next, &dropped) {
+        return Err(format!("hidden이 쓰는 서식 {k}를 지운다"));
     }
     if Reach::of(&next).objs != reach.objs {
         return Err("hidden이 보이는 개체를 바꾼다".into());
@@ -297,6 +311,26 @@ fn cell(s: &str) -> bool {
     s.split_once('.').is_some_and(|(r, c)| num(r) && num(c))
 }
 
+/// `keys` 중 상태 `st`가 쓰는 것(글 속성, 레지스터 값 속 열쇠 이름). 없으면 `None`.
+fn in_use<'a>(st: &HwpDoc, keys: &BTreeSet<&'a str>) -> Option<&'a str> {
+    fn walk<'a>(v: &Value, keys: &BTreeSet<&'a str>) -> Option<&'a str> {
+        match v {
+            Value::String(s) => keys.get(s.as_str()).copied(),
+            Value::Array(a) => a.iter().find_map(|x| walk(x, keys)),
+            Value::Object(o) => o.values().find_map(|x| walk(x, keys)),
+            _ => None,
+        }
+    }
+    if keys.is_empty() {
+        return None;
+    }
+    st.text
+        .0
+        .values()
+        .find_map(|t| used_keys(t).into_iter().find_map(|k| keys.get(k.as_str()).copied()))
+        .or_else(|| st.reg.0.values().find_map(|v| walk(v, keys)))
+}
+
 /// 숨은 자료로 올 수 있는 열쇠와 op 종류: 개체 값 `o:N`, 표 값 `t:N:이름`, 칸 속성 `c:N.N:이름`(레지스터),
 /// 그릇 글 `x:N:이름`, 칸 글 `c:N.N`(글), 행·열 목록 `rows:N`·`cols:N`(목록).
 fn key_form(op: &HwpOp) -> bool {
@@ -304,8 +338,13 @@ fn key_form(op: &HwpOp) -> bool {
         HwpOp::Reg(r) => {
             let k = r.key.as_str();
             if let Some(key) = k.strip_prefix(K_PREFIX) {
-                // 서식 열쇠는 값의 해시다: 값과 맞지 않는 열쇠는 받지 않는다.
-                return r.value.as_ref().is_some_and(|v| format_key_of(key, v));
+                // 서식 열쇠는 값의 해시다: 값과 맞지 않는 열쇠는 받지 않는다. 지우기는 해시 꼴만 본다.
+                return match &r.value {
+                    Some(v) => format_key_of(key, v),
+                    None => key.split_once('.').is_some_and(|(kind, h)| {
+                        !kind.is_empty() && kind.len() <= 8 && h.len() == 32 && h.bytes().all(|c| c.is_ascii_hexdigit())
+                    }),
+                };
             }
             k.strip_prefix("o:").is_some_and(num)
                 || k.strip_prefix("t:").and_then(|r| r.split_once(':')).is_some_and(|(t, n)| num(t) && name(n))

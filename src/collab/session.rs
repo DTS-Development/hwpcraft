@@ -802,7 +802,10 @@ fn land_show(st: &mut HwpDoc, core: &mut DocumentCore, show: &[HwpOp]) -> Result
     }
     apply_remote(st, core, show)?;
     let again = capture(&mut st.clone(), core, &mut Counter(SCRATCH_IDS))?;
-    match again.iter().find(|op| !hidden::settle_key(hidden::op_key(op)) && !range_only(op)) {
+    // 서식 내용(`k:`) set은 보지 않는다: 잡기는 서식표 항목 중 상태에 없는 것을 모두 내는데, 숨은 자료가
+    // 저장본 서식표에만 있는 서식을 지웠으면 그것이 다시 나온다(다음 잡기 때 남에게 보낸다).
+    let fmt = |op: &HwpOp| hidden::op_key(op).starts_with(super::formats::K_PREFIX);
+    match again.iter().find(|op| !hidden::settle_key(hidden::op_key(op)) && !range_only(op) && !fmt(op)) {
         Some(op) => Err(format!("반영한 문서가 상태와 다르다: {}", hidden::op_key(op))),
         None => Ok(()),
     }

@@ -537,16 +537,18 @@ fn ops_closure(log: &[(u64, usize, Value)], from: u64) -> u64 {
     s
 }
 
-/// 저장본으로 연 상태 `opened`가 확정 상태 `confirmed`를 다 갖는다: 서식 내용(`k:`)을 뺀 나머지는 같고, 확정 상태의
-/// `k:`는 모두 같은 값으로 있다(저장본 서식표에만 있는 쓰지 않는 서식은 더 있어도 된다).
+/// 저장본으로 연 상태 `opened`가 확정 상태 `confirmed`와 같다: 서식 내용(`k:`)까지 같은 값으로 같은 것만 있다.
+/// 저장본 서식표에만 있는 서식은 숨은 자료가 지운다 — 남으면 연 쪽이 그 서식을 쓸 때 서식 내용을 보내지 않는다.
 fn covers(opened: &HwpDoc, confirmed: &HwpDoc) -> bool {
-    same_but_formats(opened, confirmed)
-        && confirmed
-            .reg
+    let formats = |d: &HwpDoc| -> Vec<(String, Value)> {
+        d.reg
             .0
             .iter()
             .filter(|(k, _)| k.starts_with(crate::collab::formats::K_PREFIX))
-            .all(|(k, v)| opened.reg.0.get(k) == Some(v))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    };
+    same_but_formats(opened, confirmed) && formats(opened) == formats(confirmed)
 }
 
 /// 목록마다 원소 id가 한 번씩만 있다.
@@ -639,8 +641,8 @@ impl Wire {
         if !p.s.resyncing() {
             assert!(unique_ids(&p.s.confirmed), "{c}번 확정 상태에 같은 id가 두 번 있다(rev {})", p.s.rev());
             let want = self.at.entry(p.s.rev()).or_insert_with(|| p.s.confirmed.clone());
-            // 저장본으로 늦게 연 쪽은 저장본 서식표에만 있는 쓰지 않는 서식(`k:`)을 더 가질 수 있다.
-            let same = want.canon() == p.s.confirmed.canon() || covers(&p.s.confirmed, want) || covers(want, &p.s.confirmed);
+            // 저장본으로 늦게 연 쪽도 서식 내용(`k:`)까지 같다(저장본 서식표에만 있는 서식은 숨은 자료가 지운다).
+            let same = want.canon() == p.s.confirmed.canon();
             assert!(same, "{c}번 확정 상태가 rev {}에서 갈렸다: {:?} / {:?}", p.s.rev(), state_diff(want, &p.s.confirmed), state_diff(&p.s.confirmed, want));
         }
     }
@@ -932,7 +934,8 @@ fn mixed_edit(core: &mut DocumentCore, rng: &mut Rng) {
 
 #[test]
 fn session_fuzz_mixed_with_saves() {
-    for seed in 0..30 {
+    // 83: 저장본 서식표에만 있는 서식(`k:`)을 숨은 자료가 지우고, show를 반영한 뒤 다시 잡을 때 그 `k:`는 보지 않는다.
+    for seed in (0..30).chain([83]) {
         session_fuzz(seed..seed + 1, 4, 90, mixed_doc, mixed_edit);
     }
 }
@@ -1309,6 +1312,39 @@ fn hidden_fixture() -> (Vec<u8>, Value, u64, HwpDoc) {
     (bytes, meta, rev, base)
 }
 
+/// 저장본 서식표에는 확정 상태에 없는 서식(미확정 편집이 만든 것 — 저장할 때 걷어 내도 서식표에는 남는다)이 있을
+/// 수 있다. 늦게 온 쪽이 그것을 `k:`로 갖고 있으면 같은 서식을 쓸 때 남에게 서식 내용을 보내지 않아, 받은 쪽이
+/// 서식을 찾지 못한다. 숨은 자료가 그 `k:`를 지워 보내 늦게 온 쪽이 서식 내용을 함께 보내게 한다.
+#[test]
+fn a_format_left_in_the_saved_table_is_sent_by_the_late_joiner() {
+    // HWPX는 저장본이 잃은 차이를 show로 싣고 받는 쪽이 문서에 반영한 뒤 다시 잡아 확인한다.
+    for (base, hwpx) in [(doc as fn() -> DocumentCore, false), (mixed_hwpx_doc, true)] {
+        let bold = r#"{"bold":true}"#;
+        let (mut w, mut peers) = group(2, base);
+        // 0번의 보내지 않은 굵게: 저장본은 걷어 낸 문서지만 서식표에 그 모양이 남는다.
+        let p0 = &mut peers[0];
+        p0.core.apply_char_format_native(0, 0, 0, 2, bold).unwrap();
+        p0.s.edited(&mut p0.core, false, 0.0);
+        let (bytes, meta, rev, warns) = peers[0].s.snapshot(&peers[0].core, hwpx).unwrap();
+        assert!(warns.is_empty(), "hwpx {hwpx}: {warns:?}");
+        let meta = wire(&meta);
+        let mut core = DocumentCore::from_bytes(&bytes).unwrap();
+        let s = Session::start(&mut core, rev, Some(0), &meta, false).unwrap();
+        let mut late = Peer { core, s };
+        assert!(late.s.take_warns().is_empty());
+        assert_eq!(late.s.st.canon(), peers[1].s.confirmed.canon(), "hwpx {hwpx}: 연 상태 = 확정 상태(서식 내용까지)");
+        // 늦게 온 쪽이 같은 굵게를 먼저 보낸다: 1번은 0번 편집보다 이것을 먼저 받는다.
+        late.core.apply_char_format_native(0, 0, 0, 2, bold).unwrap();
+        late.s.edited(&mut late.core, false, 0.0);
+        peers.push(late);
+        w.seen.push(rev as usize);
+        w.collect(2, &mut peers[2], false);
+        w.deliver(1, &mut peers[1], usize::MAX);
+        healthy(&mut peers[1], 0, "늦게 온 쪽 서식 받기");
+        sync(&mut w, &mut peers, 2);
+    }
+}
+
 /// 조작된 hidden은 얹지 않는다: 멈추지 않고, hidden 없이 연 것과 같은 상태로 열고, 경고를 남긴다.
 #[test]
 fn a_tampered_hidden_meta_is_refused_whole() {
@@ -1350,8 +1386,19 @@ fn a_tampered_hidden_meta_is_refused_whole() {
         h["n"] = json!(1 + h["bins"].as_array().map_or(0, Vec::len));
         h
     };
+    // 본문이 쓰는 서식 내용을 지우려는 op.
+    let used_format = {
+        let body = crate::collab::engine::body_key(base.seq_ids(crate::collab::engine::SECS)[0]);
+        let k = crate::collab::engine::used_keys(&base.story(&body)).into_iter().next().unwrap();
+        let del = HwpOp::Reg(RegOp { key: format!("{}{k}", crate::collab::formats::K_PREFIX), value: None });
+        let mut h = h.clone();
+        h["ops"] = wire_out(&[del]);
+        h["n"] = json!(1 + h["bins"].as_array().map_or(0, Vec::len));
+        h
+    };
     let cases: Vec<(&str, Value, &str)> = vec![
         ("객체가 아님", json!("x"), "객체가 아니다"),
+        ("쓰는 서식 지우기", used_format, "쓰는 서식"),
         ("배열 hidden(옛 꼴)", h["ops"].clone(), "객체가 아니다"),
         ("n 없음", { let mut h = h.clone(); h.as_object_mut().unwrap().remove("n"); h }, "n이 없다"),
         ("n 틀림", { let mut h = h.clone(); h["n"] = json!(n + 1); h }, "개수가 맞지 않는다"),
