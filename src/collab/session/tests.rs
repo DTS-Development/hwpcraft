@@ -685,6 +685,23 @@ impl Wire {
                 again.is_empty() || (c >= first_late && again.iter().all(known)),
                 "seed {seed}: {c}번 문서가 상태와 다르다 {again:?}"
             );
+            // 표 높이 맞춤은 멱등이다: 위 잡기가 한 번 불렀으니 더 불러도 표 높이가 그대로다(seed 120·128).
+            let heights = |core: &DocumentCore| -> Vec<u32> {
+                core.document
+                    .sections
+                    .iter()
+                    .flat_map(|s| s.paragraphs.iter().flat_map(|p| p.controls.iter()))
+                    .filter_map(|x| match x {
+                        crate::model::control::Control::Table(t) => Some(t.common.height),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            let settled = heights(&p.core);
+            for _ in 0..2 {
+                p.core.settle_grown_table_heights();
+                assert_eq!(heights(&p.core), settled, "seed {seed}: {c}번 표 높이 맞춤을 다시 부르니 높이가 바뀐다");
+            }
             // 받은 변경은 바뀐 곳만 다시 짠다(tick이 문서 전체를 다시 짜지 않는다): 전체를 다시 짠 것과 같게 그린다.
             // 저장본으로 늦게 연 쪽은 파일에서 읽은 칸 줄 배치 때문에 표 높이가 다를 수 있어(알려진 편차) 뺀다.
             if c < first_late {
