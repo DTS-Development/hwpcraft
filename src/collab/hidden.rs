@@ -281,8 +281,9 @@ fn check_show(st: &HwpDoc, keys: &Keys, show: &[HwpOp], dropped: &BTreeSet<&str>
 }
 
 /// 실어도 되는 열쇠인가: 문서에 닿지 않거나(`reach`), `before`→`after`에서 id 목록이 그대로인 행·열 목록(크기
-/// 값만 다름)이거나, 행이나 열이 다 지워진 표의 목록. 저장할 때 다시 재는 보이는 값([`settle_key`])은 여기 들지
-/// 않는다: 보이는 차이(`show`)로 문서에도 반영해야 연 쪽 문서가 남과 같아진다(HWPX는 칸 추가 바이트를 다르게 적는다).
+/// 값만 다름)이거나, 행이나 열이 다 지워진 표(저장본에서도 빈 표)의 목록. 저장할 때 다시 재는 보이는 값
+/// ([`settle_key`])은 여기 들지 않는다: 보이는 차이(`show`)로 문서에도 반영해야 연 쪽 문서가 남과 같아진다
+/// (HWPX는 칸 추가 바이트를 다르게 적는다).
 fn carry(k: &str, before: &HwpDoc, after: &HwpDoc, reach: &Reach) -> bool {
     if !reach.live(k) {
         return true;
@@ -290,8 +291,11 @@ fn carry(k: &str, before: &HwpDoc, after: &HwpDoc, reach: &Reach) -> bool {
     let Some(t) = k.strip_prefix("rows:").or_else(|| k.strip_prefix("cols:")) else {
         return false;
     };
-    let empty = |pre: &str| after.seq_ids(&format!("{pre}{t}")).is_empty();
-    before.seq_ids(k) == after.seq_ids(k) || empty("rows:") || empty("cols:")
+    // 행이나 열이 다 지워진 표는 문서에 담기지 않아 저장본에서도 행·열이 없다. 그때만 목록을 싣는다(보이는 표를
+    // 비우며 목록을 바꾸지 못하게).
+    let empty = |d: &HwpDoc, pre: &str| d.seq_ids(&format!("{pre}{t}")).is_empty();
+    let gone = |d: &HwpDoc| empty(d, "rows:") || empty(d, "cols:");
+    before.seq_ids(k) == after.seq_ids(k) || (gone(after) && gone(before))
 }
 
 /// 확정 상태에 없는(기본값으로 보는) 칸 속성을 저장본이 기본값 그대로 적은 경우. 동시 행·열 넣기가 만난 칸은

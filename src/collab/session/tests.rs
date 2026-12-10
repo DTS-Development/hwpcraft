@@ -1416,6 +1416,19 @@ fn a_tampered_hidden_meta_is_refused_whole() {
         h["n"] = json!(1 + h["bins"].as_array().map_or(0, Vec::len));
         h
     };
+    // 보이는 표의 열을 다 지우고 행을 바꾸는 op: "다 지워진 표" 예외는 저장본에서도 빈 표일 때만이다(sec S2).
+    let emptied = {
+        let mut ops: Vec<HwpOp> = base
+            .seq_ids(&format!("cols:{tbl}"))
+            .into_iter()
+            .map(|id| HwpOp::Seq(KeyedSeq { key: format!("cols:{tbl}"), op: SeqOp::Del { i: 0, id } }))
+            .collect();
+        ops.push(HwpOp::Seq(KeyedSeq { key: format!("rows:{tbl}"), op: SeqOp::Ins { i: 0, id: 900_100, v: json!({}) } }));
+        let mut h = h.clone();
+        h["n"] = json!(ops.len() + h["bins"].as_array().map_or(0, Vec::len));
+        h["ops"] = wire_out(&ops);
+        h
+    };
     let mut too_many = h.clone();
     too_many["bins"] = json!(vec!["bin:ab"; 100_001]);
     too_many["n"] = json!(100_001 + h["ops"].as_array().unwrap().len());
@@ -1464,6 +1477,7 @@ fn a_tampered_hidden_meta_is_refused_whole() {
     let cases: Vec<(&str, Value, &str)> = vec![
         ("객체가 아님", json!("x"), "객체가 아니다"),
         ("큰 숨은 표", huge_table, "너무 크다"),
+        ("보이는 표 비우기", emptied, "보이는 자료를 바꾼다"),
         ("방 밖 id", far_id, "방 밖 id"),
         ("쓰는 서식 지우기", used_format, "쓰는 서식"),
         ("배열 hidden(옛 꼴)", h["ops"].clone(), "객체가 아니다"),
