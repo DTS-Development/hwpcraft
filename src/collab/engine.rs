@@ -420,6 +420,8 @@ fn section_sets(
 /// 먼저 반영하고, 받기 전 배치와 글을 기억해 두었다가 끝에 바뀐 표·그릇마다 한 번 맞춘다.
 pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> Result<(), String> {
     let mut touched = BTreeSet::new();
+    // 칸 글 말고도 바뀐 것(행·열·칸 속성·표 속성)이 있는 표: 표 전체를 다시 흘리고 구역을 다시 조판한다.
+    let mut heavy = BTreeSet::new();
     let mut old_lay = HashMap::new();
     let mut old_story = HashMap::new();
     let mut fresh = Vec::new();
@@ -471,6 +473,18 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
             if let Some(tid) = table {
                 old_lay.entry(tid).or_insert_with(|| Layout::of(st, tid));
                 touched.insert(tid);
+                // 칸 글이 늘어 표 높이만 바뀐 것(`t:*:obj`)은 편집기 칸 입력도 내는 것이라 칸 글과 같이 본다.
+                let light = match op {
+                    HwpOp::Text(t) => t.key.starts_with("c:"),
+                    HwpOp::Reg(r) => {
+                        r.key == format!("t:{tid}:obj")
+                            && super::table::height_only(st.reg.0.get(&r.key), r.value.as_ref())
+                    }
+                    HwpOp::Seq(_) => false,
+                };
+                if !light {
+                    heavy.insert(tid);
+                }
             }
             let held = table.is_some() || inner_owner(key).is_some();
             if let (true, HwpOp::Text(t)) = (held, op) {
@@ -582,14 +596,15 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
     if nests {
         check_nest(st)?;
     }
-    if !(touched.is_empty()
+    let synced = !(touched.is_empty()
         && fresh.is_empty()
         && made.is_empty()
         && objs.is_empty()
-        && inner.is_empty())
-    {
+        && inner.is_empty());
+    if synced {
         let seen = Seen {
             touched: &touched,
+            heavy: &heavy,
             fresh: &fresh,
             made: &made,
             objs: &objs,
@@ -610,6 +625,9 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
         // 각주·미주 번호는 상태에 없다(문서 순서로 매기는 값): 들고 나간 뒤 다시 매긴다.
         core.refresh_footnote_numbers(0);
         core.refresh_endnote_numbers(usize::MAX);
+    }
+    // 쪽 나누기는 여기서 한 번(표·개체만 바뀐 받기 포함).
+    if notes || shaped || synced {
         core.paginate_if_needed();
     }
     Ok(())
@@ -770,8 +788,9 @@ fn intern_any(doc: &mut Document, reg: &craft_collab_ot::reg::RegDoc, k: &str) -
     intern(doc, reg, k, 0, &mut added).map(|_| ())
 }
 
-/// 반영한 표의 칸 문단을 다시 흘릴 자리: (구역, 문단, 표까지 경로, 표 controls 색인, 칸마다 문단 수).
-type Reflow = (usize, usize, Vec<(usize, usize, usize)>, usize, Vec<usize>);
+/// 반영한 표의 칸 문단을 다시 흘릴 자리: (구역, 문단, 표까지 경로, 표 controls 색인, 칸마다 다시 흘릴 문단 수
+/// (0이면 그 칸은 그대로), 칸 글만 바뀌었나). 칸 글만 바뀐 표는 편집기 칸 입력처럼 바깥 문단만 다시 조판한다.
+type Reflow = (usize, usize, Vec<(usize, usize, usize)>, usize, Vec<usize>, bool);
 
 /// 개체 그릇 문단을 다시 흘리는 길(편집 명령이 쓰는 것과 같은 것).
 #[derive(Clone, Copy, PartialEq)]
@@ -793,6 +812,8 @@ type InnerReflow = (usize, usize, Vec<(usize, usize, usize)>, bool, usize, Flow,
 struct Seen<'s> {
     /// 속이 바뀐 표.
     touched: &'s BTreeSet<u64>,
+    /// 그 가운데 칸 글 말고도 바뀐 것이 있는 표.
+    heavy: &'s BTreeSet<u64>,
     /// 본문 글을 맞추며 새로 지은 표.
     fresh: &'s [u64],
     /// 본문 글을 맞추며 새로 만든 표 밖 개체.
@@ -803,7 +824,13 @@ struct Seen<'s> {
     inner: &'s BTreeSet<String>,
 }
 
-/// 바뀐 표·개체·그릇을 상태에 맞추고, 그 문단을 다시 흘린 뒤 구역을 다시 조판한다.
+#[cfg(test)]
+thread_local! {
+    /// 받기에서 구역 전체를 다시 조판한 횟수(시험용).
+    pub(crate) static SECTION_RECOMPOSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// 바뀐 표·개체·그릇을 상태에 맞추고, 그 문단을 다시 흘린 뒤 구역(칸 글만 바뀐 표는 바깥 문단)을 다시 조판한다.
 fn sync_tables(
     st: &HwpDoc,
     core: &mut DocumentCore,
@@ -899,10 +926,14 @@ fn sync_tables(
         );
     }
     let mut secs = BTreeSet::new();
-    for (si, pi, prefix, ci, paras) in reflow {
+    let mut outer = BTreeSet::new();
+    for (si, pi, prefix, ci, paras, light) in reflow {
         let mut path = prefix.clone();
         path.push((ci, 0, 0));
         for (cell, n) in paras.into_iter().enumerate() {
+            if n == 0 {
+                continue;
+            }
             path.last_mut().expect("경로").1 = cell;
             for cpi in 0..n {
                 core.reflow_cell_paragraph_by_path(si, pi, &path, cpi);
@@ -911,7 +942,11 @@ fn sync_tables(
         }
         let top = prefix.first().map_or(ci, |e| e.0);
         core.mark_cell_control_dirty(si, pi, top);
-        secs.insert(si);
+        if light {
+            outer.insert((si, pi));
+        } else {
+            secs.insert(si);
+        }
     }
     // 그릇 글은 그 편집 명령과 같은 길로 다시 흘린다(경로로 닿지 않는 깊은 곳은 그리기 때 짠다).
     for (si, pi, prefix, reach, ci, flow, n) in inner_reflow {
@@ -940,12 +975,20 @@ fn sync_tables(
         core.mark_cell_control_dirty(si, pi, top);
         secs.insert(si);
     }
-    // 표 구조 명령(insert_table_row_native 등)과 같은 뒤처리.
+    // 표 구조 명령(insert_table_row_native 등)과 같은 뒤처리. 칸 글만 바뀐 표는 그 바깥 문단만 다시 조판한다
+    // (조판 캐시도 비운다). 쪽 나누기는 `apply_remote` 끝에서 한 번 한다.
+    for &(si, pi) in &outer {
+        if !secs.contains(&si) {
+            core.document.sections[si].raw_stream = None;
+            core.recompose_paragraph(si, pi);
+        }
+    }
     for si in secs {
         core.document.sections[si].raw_stream = None;
+        #[cfg(test)]
+        SECTION_RECOMPOSES.with(|n| n.set(n.get() + 1));
         core.recompose_section(si);
     }
-    core.paginate_if_needed();
     Ok(())
 }
 
@@ -1068,10 +1111,16 @@ impl Walk<'_, '_> {
         }
         let mut reflow = built || rebuilt;
         let lay = Layout::of(self.pj.st, tid);
+        // 본문 표에서 칸 글만 바뀌었으면(행·열 배치와 속성은 그대로) 바뀐 칸만 다시 흘린다(C1).
+        let light = rebuilt
+            && prefix.is_empty()
+            && !self.seen.heavy.contains(&tid)
+            && self.pj.old_lay.get(&tid).is_some_and(|old| *old == lay);
         if lay.is_empty() {
-            self.push_reflow(reflow, t, prefix, ci);
+            self.push_reflow(reflow, t, prefix, ci, None);
             return Ok(());
         }
+        let mut cells = Vec::with_capacity(t.cells.len());
         for (cell_idx, cell) in t.cells.iter_mut().enumerate() {
             let (Some(&r), Some(&c)) = (lay.rows.get(cell.row as usize), lay.cols.get(cell.col as usize))
             else {
@@ -1079,18 +1128,36 @@ impl Walk<'_, '_> {
             };
             let key = cell_key(r, c);
             let story = cell_story(self.pj.st, &key, self.pj.keys);
-            reflow |= self.list(&mut cell.paragraphs, &story, prefix, Some((ci, cell_idx)))?;
+            let changed = self.list(&mut cell.paragraphs, &story, prefix, Some((ci, cell_idx)))?;
+            reflow |= changed;
+            cells.push(changed || self.pj.old_story.contains_key(&key));
         }
-        self.push_reflow(reflow, t, prefix, ci);
+        self.push_reflow(reflow, t, prefix, ci, light.then_some(cells));
         Ok(())
     }
 
-    fn push_reflow(&mut self, yes: bool, t: &Table, prefix: &[(usize, usize, usize)], ci: usize) {
+    /// `only`: 칸 글만 바뀐 표에서 다시 흘릴 칸(나머지 칸은 그대로 둔다). 없으면 모든 칸.
+    fn push_reflow(
+        &mut self,
+        yes: bool,
+        t: &Table,
+        prefix: &[(usize, usize, usize)],
+        ci: usize,
+        only: Option<Vec<bool>>,
+    ) {
         // 경로로 닿지 않는 그릇 속 표는 편집 명령도 없다: 그리기 때 짠다.
         if yes && self.blind == 0 {
-            let paras = t.cells.iter().map(|c| c.paragraphs.len()).collect();
+            let paras = t
+                .cells
+                .iter()
+                .enumerate()
+                .map(|(i, c)| match &only {
+                    Some(o) if !o[i] => 0,
+                    _ => c.paragraphs.len(),
+                })
+                .collect();
             self.reflow
-                .push((self.si, self.pi, prefix.to_vec(), ci, paras));
+                .push((self.si, self.pi, prefix.to_vec(), ci, paras, only.is_some()));
         }
     }
 }

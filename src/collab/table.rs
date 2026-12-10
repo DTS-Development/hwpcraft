@@ -746,6 +746,16 @@ pub fn table_of(st: &HwpDoc, key: &str) -> Option<u64> {
         .and_then(|(k, _)| num(&k["rows:".len()..]))
 }
 
+/// 표 개체 속성(`t:*:obj`) 두 값이 높이(개체 공통 속성 16~19바이트)만 다른가. 파일에서 읽은 값은 끝의 0인
+/// 선택 필드가 없을 수 있어 짧은 쪽 끝을 0으로 채워 본다.
+pub fn height_only(old: Option<&Value>, new: Option<&Value>) -> bool {
+    let rec = |v: Option<&Value>| v.and_then(|v| v["rec"].as_str()).and_then(|s| B64.decode(s).ok());
+    let (Some(a), Some(b)) = (rec(old), rec(new)) else { return false };
+    let n = a.len().max(b.len());
+    let at = |r: &[u8], i: usize| r.get(i).copied().unwrap_or(0);
+    a.len().min(b.len()) >= 20 && (0..n).filter(|i| !(16..20).contains(i)).all(|i| at(&a, i) == at(&b, i))
+}
+
 /// 받은 표 하나의 행·열 수 상한(모델의 `u16` 칸 번호를 넘지 않게)과 칸 수 상한(배치 격자 메모리).
 pub const MAX_LINES: usize = u16::MAX as usize;
 pub const MAX_CELLS: usize = 1 << 20;

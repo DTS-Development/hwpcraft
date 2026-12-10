@@ -2145,6 +2145,62 @@ fn a_received_edit_keeps_the_senders_line_positions() {
     }
 }
 
+/// 받은 칸 글은 편집기 칸 입력처럼 바깥 문단만 다시 조판한다(구역 전체가 아니다). 그래도 화면은 구역 전체를
+/// 다시 짠 것과 같아야 한다. 행을 지우는 것처럼 표 구조가 바뀌면 전처럼 구역을 다시 조판하고, 표만 바뀐
+/// 받기도 쪽을 다시 나눈다.
+#[test]
+fn a_received_cell_edit_recomposes_only_its_paragraph() {
+    use crate::collab::engine::SECTION_RECOMPOSES;
+    let mut core = DocumentCore::new_empty();
+    core.create_blank_document_native().unwrap();
+    let line = "받은 칸 글의 조판이 구역 전체 조판과 같은지 보는 긴 문단입니다. ".repeat(4);
+    for i in 0..40 {
+        core.insert_text_native(0, i, 0, &line).unwrap();
+        core.split_paragraph_native(0, i, line.chars().count(), None).unwrap();
+    }
+    core.create_table_native(0, 20, 0, 12, 3).unwrap();
+    let bytes = core.export_hwp_native().unwrap();
+    let mut a = peer(DocumentCore::from_bytes(&bytes).unwrap(), 0, &Value::Null, false);
+    let mut b = peer(DocumentCore::from_bytes(&bytes).unwrap(), 0, &Value::Null, false);
+    lease(&mut a, 10_000);
+    lease(&mut b, 20_000);
+    let mut hub = Hub::new(2);
+    let (pi, ci, ..) = table_of(&a.core);
+    let screens = |c: &DocumentCore| -> Vec<String> {
+        (0..c.page_count()).map(|n| c.render_page_svg_native(n).unwrap()).collect()
+    };
+    type Edit = Box<dyn Fn(&mut DocumentCore, usize, usize)>;
+    let edits: Vec<(&str, bool, Edit)> = vec![
+        ("칸 글 하나", false, Box::new(|c, pi, ci| drop(c.insert_text_in_cell_native(0, pi, ci, 4, 0, 0, "가").unwrap()))),
+        (
+            "칸 줄이 는다",
+            false,
+            Box::new(|c, pi, ci| drop(c.insert_text_in_cell_native(0, pi, ci, 7, 0, 0, &"칸 안 긴 글 ".repeat(40)).unwrap())),
+        ),
+        ("칸 글 지우기", false, Box::new(|c, pi, ci| drop(c.delete_text_in_cell_native(0, pi, ci, 7, 0, 0, 30).unwrap()))),
+        ("행 지우기", true, Box::new(|c, pi, ci| drop(c.delete_table_row_native(0, pi, ci, 2).unwrap()))),
+    ];
+    for (name, heavy, edit) in &edits {
+        edit(&mut a.core, pi, ci);
+        assert_eq!(a.s.edited(&mut a.core, false, 0.0), Edited::Sent, "{name}");
+        hub.collect(0, &mut a);
+        let before = SECTION_RECOMPOSES.with(|n| n.get());
+        hub.deliver(1, &mut b);
+        let n = SECTION_RECOMPOSES.with(|n| n.get()) - before;
+        hub.deliver(0, &mut a);
+        assert!(!b.s.resyncing(), "{name}");
+        assert_eq!(n > 0, *heavy, "{name}: 구역 전체 조판 {n}번");
+        assert_eq!(cell_texts(&a.core), cell_texts(&b.core), "{name}");
+        let got = screens(&b.core);
+        b.core.rebuild_section(0);
+        let full = screens(&b.core);
+        assert_eq!(got.len(), full.len(), "{name}: 쪽 수");
+        for (i, (x, y)) in got.iter().zip(&full).enumerate() {
+            assert!(x == y, "{name}: {i}쪽 화면이 다르다");
+        }
+    }
+}
+
 /// 큰 문서에서 키 하나(잡기·보내기)와 받은 변경 하나(반영·맞춤)에 드는 시간. 숫자는 메모(sim-impl-hwp.md)에 적는다.
 /// 서식표가 큰 문서(글자 모양 약 2,000개)와 200행 표 하나를 넣어, 표 칸 받기·손댄 큰 표 뒤 키·한 메시지에 변경
 /// 여럿·보기 전용 받기·HWPX 저장을 함께 잰다.
