@@ -2133,3 +2133,29 @@ fn a_visible_difference_that_cannot_land_is_not_carried() {
     assert!(carried.show.is_empty());
     assert!(!carried.skipped.is_empty());
 }
+/// 저장본 글이 확정 상태에 없는 서식을 쓴다(HWPX가 서식 값을 잃어 다시 연 글의 열쇠가 바뀐 경우와 같은 꼴): 숨은
+/// 자료는 그 서식을 지우고 show가 글을 확정 상태의 서식으로 고친다. 쓰는지는 show까지 반영한 뒤에 본다(core W1).
+#[test]
+fn a_saved_format_replaced_by_show_can_be_dropped() {
+    let mut saved = mixed_hwpx_doc();
+    saved.apply_char_format_native(0, 0, 0, 2, r#"{"bold":true,"italic":true}"#).unwrap();
+    let bytes = saved.export_hwpx_native().unwrap();
+    let mut core = mixed_hwpx_doc();
+    let st = Session::start(&mut core, 0, Some(0), &Value::Null, false).unwrap().st;
+    let mut snap = DocumentCore::from_bytes(&bytes).unwrap();
+    let (ids, carried, warns) = id_table(&st, &mut snap).unwrap();
+    assert!(warns.is_empty(), "저장 쪽 경고 없음: {warns:?}");
+    assert!(
+        carried.ops.iter().any(|op| matches!(op, HwpOp::Reg(r) if r.value.is_none() && r.key.starts_with(crate::collab::formats::K_PREFIX))),
+        "저장본에만 있는 서식을 지운다"
+    );
+    assert!(!carried.show.is_empty(), "글 모양은 show로 고친다");
+    let mut meta = json!({ "ids": ids });
+    assert!(hidden::attach(&mut meta, &carried, hidden::META_LIMIT));
+    let meta = wire(&meta);
+    let mut late = DocumentCore::from_bytes(&bytes).unwrap();
+    let mut s = Session::start(&mut late, 0, Some(0), &meta, false).unwrap();
+    assert!(s.take_warns().is_empty());
+    assert!(covers(&s.st, &st), "확정 상태와 같다: {:?}", state_diff(&s.st, &st));
+}
+

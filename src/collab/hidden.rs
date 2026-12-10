@@ -196,17 +196,6 @@ pub fn overlay(st: &mut HwpDoc, keys: &Keys, hidden: &Value) -> Result<Laid, Str
     if let Some(op) = ops.iter().find(|op| !kept(op)) {
         return Err(format!("hidden이 보이는 자료를 바꾼다: {}", op_key(op)));
     }
-    // 지운 서식은 아무 데서도 쓰지 않아야 한다(쓰는 서식 내용을 지우면 받는 쪽이 풀지 못한다).
-    let dropped: BTreeSet<&str> = ops
-        .iter()
-        .filter_map(|op| match op {
-            HwpOp::Reg(r) if r.value.is_none() => r.key.strip_prefix(K_PREFIX),
-            _ => None,
-        })
-        .collect();
-    if let Some(k) = in_use(&next, &dropped) {
-        return Err(format!("hidden이 쓰는 서식 {k}를 지운다"));
-    }
     if Reach::of(&next).objs != reach.objs {
         return Err("hidden이 보이는 개체를 바꾼다".into());
     }
@@ -230,25 +219,42 @@ pub fn overlay(st: &mut HwpDoc, keys: &Keys, hidden: &Value) -> Result<Laid, Str
             None => missing += 1,
         }
     }
-    check_show(&next, keys, &show)?;
+    // 지운 서식은 show까지 반영한 뒤 아무 데서도 쓰지 않아야 한다(쓰는 서식 내용을 지우면 받는 쪽이 풀지 못한다).
+    // HWPX가 서식 값을 잃은 저장본은 글이 저장본에만 있는 서식을 쓰고, show가 그 글을 확정 상태의 서식으로 고친다.
+    let dropped: BTreeSet<&str> = ops
+        .iter()
+        .filter_map(|op| match op {
+            HwpOp::Reg(r) if r.value.is_none() => r.key.strip_prefix(K_PREFIX),
+            _ => None,
+        })
+        .collect();
+    check_show(&next, keys, &show, &dropped)?;
     *st = next;
     Ok(Laid { ops: ops.len(), missing_bins: missing, show })
 }
 
 /// 보이는 차이를 숨은 자료를 얹은 상태 사본에 적용해 보고, 글이 쓰는 서식 열쇠가 다 풀리는지 본다(문서에 반영하다
-/// 서식을 찾지 못해 멈추지 않게).
-fn check_show(st: &HwpDoc, keys: &Keys, show: &[HwpOp]) -> Result<(), String> {
-    if show.is_empty() {
-        return Ok(());
-    }
-    let mut next = st.clone();
-    for op in show {
-        next.apply(op).map_err(|e| format!("hidden.show op {}: {e}", op_key(op)))?;
+/// 서식을 찾지 못해 멈추지 않게). 숨은 자료가 지운 서식(`dropped`)은 반영한 뒤 아무 데서도 쓰지 않아야 하고, 문서
+/// 서식표에 남아 있어도 풀린 것으로 치지 않는다.
+fn check_show(st: &HwpDoc, keys: &Keys, show: &[HwpOp], dropped: &BTreeSet<&str>) -> Result<(), String> {
+    let next = if show.is_empty() {
+        None
+    } else {
+        let mut next = st.clone();
+        for op in show {
+            next.apply(op).map_err(|e| format!("hidden.show op {}: {e}", op_key(op)))?;
+        }
+        Some(next)
+    };
+    let after = next.as_ref().unwrap_or(st);
+    if let Some(k) = in_use(after, dropped) {
+        return Err(format!("hidden이 쓰는 서식 {k}를 지운다"));
     }
     for op in show {
         let HwpOp::Text(t) = op else { continue };
         for k in used_keys(&t.delta) {
-            if !next.reg.0.contains_key(&format!("{K_PREFIX}{k}")) && keys.lookup(&k).is_none() {
+            let held = after.reg.0.contains_key(&format!("{K_PREFIX}{k}"));
+            if !held && (dropped.contains(k.as_str()) || keys.lookup(&k).is_none()) {
                 return Err(format!("hidden.show가 없는 서식 {k}를 쓴다"));
             }
         }

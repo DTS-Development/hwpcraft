@@ -888,7 +888,21 @@ pub fn id_table(live: &HwpDoc, snap: &mut DocumentCore) -> Result<(Vec<u64>, hid
         let mut probe = again.clone();
         m.get("hidden").map(|h| hidden::overlay(&mut probe, &keys, h)).transpose().map(|l| (probe, l))
     };
-    let mut probe = match lay(&carried) {
+    // 저장본에만 있는 서식 지우기는 글이 그 서식을 쓰지 않아야 한다. HWPX가 서식 값을 잃은 저장본은 글이 그 서식을
+    // 쓰고 show가 글을 고치므로, 보이는 차이를 재는 첫 얹기는 지우기를 빼고 한다(지우기는 show와 함께 다시 본다).
+    let dropping = |op: &HwpOp| {
+        matches!(op, HwpOp::Reg(r) if r.value.is_none() && r.key.starts_with(super::formats::K_PREFIX))
+    };
+    let kept_ops: Vec<HwpOp> = carried.ops.iter().filter(|op| !dropping(op)).cloned().collect();
+    let first = if kept_ops.len() < carried.ops.len() && !carried.skipped.is_empty() {
+        let mut c = hidden::Carried::default();
+        c.ops = kept_ops.clone();
+        c.bins = carried.bins.clone();
+        lay(&c)
+    } else {
+        lay(&carried)
+    };
+    let mut probe = match first {
         Ok((p, _)) => Some(p),
         Err(e) => {
             warns.push(format!("숨은 자료를 다시 얹지 못한다: {e}"));
@@ -926,6 +940,8 @@ pub fn id_table(live: &HwpDoc, snap: &mut DocumentCore) -> Result<(Vec<u64>, hid
             }
             Err(e) => {
                 carried.show.clear();
+                // show 없이는 글이 쓰는 서식을 지울 수 없다: 지우기를 빼야 받는 쪽이 나머지 숨은 자료를 얹는다.
+                carried.ops = kept_ops;
                 warns.push(format!("보이는 차이 {}개를 싣지 못했다: {e}", carried.skipped.len()));
             }
         }
