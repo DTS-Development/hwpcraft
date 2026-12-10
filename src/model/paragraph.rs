@@ -2644,11 +2644,12 @@ impl Paragraph {
         // 3. char_shapes 결합 (other의 start_pos에 utf16_end 추가)
         for cs in &other.char_shapes {
             let new_pos = cs.start_pos + utf16_end;
-            // 중복 위치에 같은 스타일이면 스킵
+            // 앞 구간과 같은 스타일이면 스킵(이어 붙인 같은 모양을 두 구간으로 나눠 두지 않는다: 동시 편집에서 받은 쪽이
+            // 지은 문단은 한 구간이라, 나눠 두면 글자 x 누적이 달라져 보낸 쪽과 화면·저장본이 갈라진다)
             if self
                 .char_shapes
                 .last()
-                .map(|last| last.start_pos == new_pos && last.char_shape_id == cs.char_shape_id)
+                .map(|last| last.char_shape_id == cs.char_shape_id)
                 .unwrap_or(false)
             {
                 continue;

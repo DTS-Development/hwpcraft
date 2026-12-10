@@ -1139,11 +1139,15 @@ fn refresh(core: &mut DocumentCore, si: usize, changed: Changed) {
     for pi in changed.start..changed.start + changed.inserted {
         core.reflow_paragraph(si, pi);
     }
+    // 새로 생긴 문단(나누기·붙여 넣기의 뒤쪽)의 세로 위치 0은 쪽 나눔 표시가 아니라 아직 안 정한 값이다. 편집기
+    // 나누기처럼 그 범위를 넘겨 흐름에 잇는다. 넘기지 않으면 0을 쪽 나눔으로 지켜 보낸 쪽과 줄 배치가 갈라진다.
+    let common = changed.removed.min(changed.inserted);
+    let fresh = (changed.inserted > common).then(|| changed.start + common..changed.start + changed.inserted);
     let hwp3 = core.document.layout_profile().hwp3_layout();
     crate::renderer::composer::recalculate_section_vpos(
         &mut core.document.sections[si].paragraphs,
         first,
-        None,
+        fresh,
         stored_end,
         &core.styles,
         core.dpi,
@@ -1152,7 +1156,6 @@ fn refresh(core: &mut DocumentCore, si: usize, changed: Changed) {
     // 편집 명령과 같게 바뀐 문단만 다시 조판한다(구역 전체 조판·쪽 나누기는 키 하나에 너무 크다). 쪽 나누기는
     // `apply_remote` 끝에서 한 번 한다.
     core.flush_cell_format_vpos();
-    let common = changed.removed.min(changed.inserted);
     for pi in changed.start..changed.start + common {
         core.recompose_paragraph(si, pi);
     }

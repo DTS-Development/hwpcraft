@@ -1772,6 +1772,59 @@ fn a_received_edit_lays_out_like_a_full_rebuild() {
     }
 }
 
+/// 받은 쪽 문서의 줄 세로 위치(`LineSeg.vertical_pos`)는 보낸 쪽 편집기가 적은 것과 같아야 한다: 이 값은 쪽
+/// 나누기에 쓰이고 저장본에 그대로 들어가니, 다르면 화면도 누가 저장하느냐에 따라 저장본도 갈라진다.
+#[test]
+fn a_received_edit_keeps_the_senders_line_positions() {
+    let mut core = DocumentCore::new_empty();
+    core.create_blank_document_native().unwrap();
+    let line = "보낸 쪽과 받은 쪽의 줄 세로 위치가 같은지 보는 긴 문단입니다. ".repeat(4);
+    for i in 0..60 {
+        core.insert_text_native(0, i, 0, &line).unwrap();
+        core.split_paragraph_native(0, i, line.chars().count(), None).unwrap();
+    }
+    let bytes = core.export_hwp_native().unwrap();
+    let mut a = peer(DocumentCore::from_bytes(&bytes).unwrap(), 0, &Value::Null, false);
+    let mut b = peer(DocumentCore::from_bytes(&bytes).unwrap(), 0, &Value::Null, false);
+    lease(&mut a, 10_000);
+    lease(&mut b, 20_000);
+    let mut hub = Hub::new(2);
+    let vpos = |c: &DocumentCore| -> Vec<Vec<i32>> {
+        c.document.sections[0]
+            .paragraphs
+            .iter()
+            .map(|p| p.line_segs.iter().map(|l| l.vertical_pos).collect())
+            .collect()
+    };
+    let screens = |c: &DocumentCore| -> Vec<String> {
+        (0..c.page_count()).map(|n| c.render_page_svg_native(n).unwrap()).collect()
+    };
+    let edits: Vec<Box<dyn Fn(&mut DocumentCore)>> = vec![
+        Box::new(|c| drop(c.insert_text_native(0, 5, 3, &"넣은 글 ".repeat(30)).unwrap())),
+        Box::new(|c| drop(c.split_paragraph_native(0, 10, 7, None).unwrap())),
+        Box::new(|c| drop(c.split_paragraph_native(0, 12, 0, None).unwrap())),
+        Box::new(|c| drop(c.merge_paragraph_native(0, 20).unwrap())),
+        Box::new(|c| drop(c.delete_range_native(0, 30, 4, 34, 2, None).unwrap())),
+        Box::new(|c| drop(c.delete_text_native(0, 0, 0, 3).unwrap())),
+    ];
+    for (n, edit) in edits.iter().enumerate() {
+        edit(&mut a.core);
+        assert_eq!(a.s.edited(&mut a.core, false, 0.0), Edited::Sent, "편집 {n}");
+        hub.collect(0, &mut a);
+        hub.deliver(1, &mut b);
+        hub.deliver(0, &mut a);
+        assert!(!b.s.resyncing(), "편집 {n}");
+        let (va, vb) = (vpos(&a.core), vpos(&b.core));
+        let first = va.iter().zip(&vb).position(|(x, y)| x != y);
+        assert!(first.is_none() && va.len() == vb.len(), "편집 {n}: 문단 {first:?}의 줄 세로 위치가 다르다");
+        let (sa, sb) = (screens(&a.core), screens(&b.core));
+        assert_eq!(sa.len(), sb.len(), "편집 {n}: 쪽 수");
+        for (i, (x, y)) in sa.iter().zip(&sb).enumerate() {
+            assert!(x == y, "편집 {n}: {i}쪽 화면이 다르다");
+        }
+    }
+}
+
 /// 큰 문서에서 키 하나(잡기·보내기)와 받은 변경 하나(반영·맞춤)에 드는 시간. 숫자는 메모(sim-impl-hwp.md)에 적는다.
 /// `cargo test --release -p rhwp --lib big_document_timing -- --ignored --nocapture`
 #[test]
