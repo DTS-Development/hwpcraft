@@ -12,15 +12,21 @@
 //!   값을 만든다. 저장본에도 없으면 싣지 못한다(그 그림은 되돌리기로 살리지 못하는 한계).
 //! - 덮을 때는 형식·개수·열쇠 꼴·op 종류를 보고, 사본에 적용해 보고, 보이는 자료를 바꾸지 않는지 다시 본다.
 //!   하나라도 맞지 않으면 아무것도 바꾸지 않는다.
+//! - 저장본이 담지 못한 보이는 차이(HWPX가 잃는 서식·누름틀 깊이 등)는 `show`에 싣는다(word의 patch와 같은
+//!   생각). 받는 쪽은 숨은 자료를 얹은 상태 사본에 `show`를 다 적용해 본 뒤에만 문서에도 반영한다
+//!   (`session::open_with`). 저장 쪽은 같은 길을 버릴 사본으로 끝까지 돌려 확정 상태가 될 때만 싣는다.
+//! - 형식 번호 `v`는 word와 같은 2다. 번호가 없거나 다른 hidden은 얹지 않는다(hwp hidden은 게시된 적이 없다).
+//!   `n`은 `ops`·`bins`·`show`를 다 센다: `show`를 모르는 참가자는 개수가 맞지 않아 hidden 전체를 버린다.
 
 use std::collections::BTreeSet;
 
 use craft_collab_ot::core::Doc;
 use serde_json::{json, Value};
 
-use super::engine::{body_key, SECS};
-use super::formats::{format_key_of, Keys, K_PREFIX};
+use super::engine::{body_key, used_keys, SECS};
+use super::formats::{format_key_of, Keys, K_PREFIX, STY_PREFIX};
 use super::object::{bin_reg, bin_value, inner_key, inner_owner};
+use super::section::SEC_PREFIX;
 use super::session::{state_diff, wire_in, wire_out};
 use super::state::{HwpDoc, HwpOp};
 use super::story::obj_kinds;
@@ -33,6 +39,9 @@ pub const META_LIMIT: usize = 2 * 1024 * 1024;
 /// 한 번에 덮을 수 있는 op·그림 수(조작된 meta 방어).
 const MAX_KEYS: usize = 100_000;
 
+/// hidden 형식 번호(word와 같다).
+const VERSION: u64 = 2;
+
 /// 저장할 때 모은 숨은 자료.
 #[derive(Debug, Default)]
 pub struct Carried {
@@ -44,6 +53,9 @@ pub struct Carried {
     pub skipped: Vec<String>,
     /// 저장본에 바이트가 없어 싣지 못한 그림 자료(되돌리기로 그 그림을 살리지 못하는 알려진 한계).
     pub lost_bins: Vec<String>,
+    /// 보이는 차이: 숨은 자료를 얹은 상태를 확정 상태로 바꾸는 나머지 op(`skipped` 열쇠). 받는 쪽은 문서에도
+    /// 반영한다. 저장 쪽이 확인하지 못하면 비운다.
+    pub show: Vec<HwpOp>,
 }
 
 /// 알려진 한계 경고(저장본에 없는 그림 자료)의 머리말.
@@ -91,10 +103,15 @@ pub fn collect(again: &HwpDoc, live: &HwpDoc, keys: &Keys) -> Carried {
 /// `meta`에 숨은 자료를 싣는다. 실을 것이 없으면 그대로 참. 실은 meta가 `limit` 바이트를 넘으면 싣지 않고
 /// 거짓(그 참가자는 숨은 자료 없이 들어온다).
 pub fn attach(meta: &mut Value, c: &Carried, limit: usize) -> bool {
-    if c.ops.is_empty() && c.bins.is_empty() {
+    if c.ops.is_empty() && c.bins.is_empty() && c.show.is_empty() {
         return true;
     }
-    meta["hidden"] = json!({ "n": c.ops.len() + c.bins.len(), "ops": wire_out(&c.ops), "bins": c.bins });
+    let n = c.ops.len() + c.bins.len() + c.show.len();
+    let mut h = json!({ "v": VERSION, "n": n, "ops": wire_out(&c.ops), "bins": c.bins });
+    if !c.show.is_empty() {
+        h["show"] = wire_out(&c.show);
+    }
+    meta["hidden"] = h;
     if serde_json::to_vec(meta).map_or(true, |b| b.len() > limit) {
         if let Some(o) = meta.as_object_mut() {
             o.remove("hidden");
@@ -110,12 +127,18 @@ pub struct Laid {
     pub ops: usize,
     /// 저장본에서 찾지 못해 얹지 못한 그림 자료 수.
     pub missing_bins: usize,
+    /// 문서에도 반영할 보이는 차이(상태 사본에서 검사를 마친 것). 상태에는 아직 얹지 않았다.
+    pub show: Vec<HwpOp>,
 }
 
 /// meta의 `hidden`을 `st`(저장본으로 연 상태)에 얹는다. 모두 검사한 뒤에만 바꾸고, 맞지 않으면 아무것도
-/// 바꾸지 않고 까닭을 돌려준다. `keys`는 연 문서의 열쇠 표.
+/// 바꾸지 않고 까닭을 돌려준다. `keys`는 연 문서의 열쇠 표. 보이는 차이(`show`)는 얹은 상태의 사본에 적용해
+/// 검사만 하고 돌려준다: 호출하는 쪽이 상태와 문서에 함께 반영한다.
 pub fn overlay(st: &mut HwpDoc, keys: &Keys, hidden: &Value) -> Result<Laid, String> {
     let obj = hidden.as_object().ok_or("hidden이 객체가 아니다")?;
+    if obj.get("v").and_then(Value::as_u64) != Some(VERSION) {
+        return Err(format!("hidden 형식 번호가 {VERSION}이 아니다"));
+    }
     let raw_ops = match obj.get("ops") {
         None => Vec::new(),
         Some(v) => v.as_array().ok_or("hidden.ops가 배열이 아니다")?.clone(),
@@ -124,12 +147,20 @@ pub fn overlay(st: &mut HwpDoc, keys: &Keys, hidden: &Value) -> Result<Laid, Str
         None => &[],
         Some(v) => v.as_array().ok_or("hidden.bins가 배열이 아니다")?,
     };
+    let raw_show = match obj.get("show") {
+        None => Vec::new(),
+        Some(v) => v.as_array().ok_or("hidden.show가 배열이 아니다")?.clone(),
+    };
     let n = obj.get("n").and_then(Value::as_u64).ok_or("hidden.n이 없다")?;
-    let count = raw_ops.len() + bins.len();
+    let count = raw_ops.len() + bins.len() + raw_show.len();
     if count > MAX_KEYS || n != count as u64 {
         return Err(format!("hidden 개수가 맞지 않는다({n} / {count})"));
     }
     let ops = wire_in(Value::Array(raw_ops)).ok_or("hidden.ops를 읽지 못했다")?;
+    let show = wire_in(Value::Array(raw_show)).ok_or("hidden.show를 읽지 못했다")?;
+    if let Some(op) = show.iter().find(|op| !show_form(op)) {
+        return Err(format!("hidden.show 열쇠 꼴: {}", op_key(op)));
+    }
     for op in &ops {
         if !key_form(op) {
             return Err(format!("hidden 열쇠 꼴: {}", op_key(op)));
@@ -185,14 +216,37 @@ pub fn overlay(st: &mut HwpDoc, keys: &Keys, hidden: &Value) -> Result<Laid, Str
             None => missing += 1,
         }
     }
+    check_show(&next, keys, &show)?;
     *st = next;
-    Ok(Laid { ops: ops.len(), missing_bins: missing })
+    Ok(Laid { ops: ops.len(), missing_bins: missing, show })
 }
 
-/// 실어도 되는 열쇠인가: 문서에 닿지 않거나(`reach`), 저장할 때 다시 재는 값이거나, `before`→`after`에서
-/// id 목록이 그대로인 행·열 목록(크기 값만 다름)이거나, 행이나 열이 다 지워진 표의 목록.
+/// 보이는 차이를 숨은 자료를 얹은 상태 사본에 적용해 보고, 글이 쓰는 서식 열쇠가 다 풀리는지 본다(문서에 반영하다
+/// 서식을 찾지 못해 멈추지 않게).
+fn check_show(st: &HwpDoc, keys: &Keys, show: &[HwpOp]) -> Result<(), String> {
+    if show.is_empty() {
+        return Ok(());
+    }
+    let mut next = st.clone();
+    for op in show {
+        next.apply(op).map_err(|e| format!("hidden.show op {}: {e}", op_key(op)))?;
+    }
+    for op in show {
+        let HwpOp::Text(t) = op else { continue };
+        for k in used_keys(&t.delta) {
+            if !next.reg.0.contains_key(&format!("{K_PREFIX}{k}")) && keys.lookup(&k).is_none() {
+                return Err(format!("hidden.show가 없는 서식 {k}를 쓴다"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 실어도 되는 열쇠인가: 문서에 닿지 않거나(`reach`), `before`→`after`에서 id 목록이 그대로인 행·열 목록(크기
+/// 값만 다름)이거나, 행이나 열이 다 지워진 표의 목록. 저장할 때 다시 재는 보이는 값([`settle_key`])은 여기 들지
+/// 않는다: 보이는 차이(`show`)로 문서에도 반영해야 연 쪽 문서가 남과 같아진다(HWPX는 칸 추가 바이트를 다르게 적는다).
 fn carry(k: &str, before: &HwpDoc, after: &HwpDoc, reach: &Reach) -> bool {
-    if !reach.live(k) || settle_key(k) {
+    if !reach.live(k) {
         return true;
     }
     let Some(t) = k.strip_prefix("rows:").or_else(|| k.strip_prefix("cols:")) else {
@@ -213,9 +267,10 @@ fn default_cell_prop(k: &str, again: &HwpDoc, live: &HwpDoc, keys: &Keys) -> boo
         && again.reg.0.get(k) == Some(&cell_prop(&Cell::default(), name, keys))
 }
 
-/// 저장할 때 다시 재는 표 값(넘친 높이·칸 크기·span). 확정 상태가 아직 그 맞춤을 받기 전이면 저장본과 다를 수
-/// 있다: 상태 값을 실어 보내면 연 쪽도 다른 쪽과 같은 맞춤을 낸다.
-fn settle_key(key: &str) -> bool {
+/// 저장할 때 다시 재는 표 값(넘친 높이·칸 크기·span·추가 바이트). 확정 상태가 아직 그 맞춤을 받기 전이면 저장본과
+/// 다를 수 있다. 보이는 차이로 상태 값을 문서에 반영하면 연 쪽도 다른 쪽과 같은 맞춤을 낸다. 반영 뒤 다시 잡을 때
+/// 파일에서 읽은 칸 줄 배치 때문에 이 값만 다를 수 있어(알려진 편차) 그 확인에서는 뺀다.
+pub(crate) fn settle_key(key: &str) -> bool {
     (key.starts_with("t:") && key.ends_with(":obj"))
         || (key.starts_with("c:") && [":w", ":h", ":span", ":extra"].iter().any(|s| key.ends_with(s)))
 }
@@ -265,6 +320,24 @@ fn key_form(op: &HwpOp) -> bool {
             let k = s.key.as_str();
             k.strip_prefix("rows:").or_else(|| k.strip_prefix("cols:")).is_some_and(num)
         }
+    }
+}
+
+/// 보이는 차이로 올 수 있는 열쇠: 숨은 자료 꼴에 더해 본문 글 `s:N`, 구역 값 `sec:N:이름`, 스타일 `sty:이름`.
+/// 서식 내용(`k:`)은 값 해시를 보는 `ops`로만 오고, 그림 자료(`bin:`)는 싣지 않으며, 구역 목록은 바꾸지 못한다.
+fn show_form(op: &HwpOp) -> bool {
+    match op {
+        HwpOp::Reg(r) => {
+            let k = r.key.as_str();
+            if k.starts_with(K_PREFIX) {
+                return false;
+            }
+            k.strip_prefix(SEC_PREFIX).and_then(|r| r.split_once(':')).is_some_and(|(s, n)| num(s) && name(n))
+                || k.strip_prefix(STY_PREFIX).is_some_and(|n| !n.is_empty() && n.len() <= 256)
+                || key_form(op)
+        }
+        HwpOp::Text(t) => t.key.strip_prefix("s:").is_some_and(num) || key_form(op),
+        HwpOp::Seq(_) => key_form(op),
     }
 }
 

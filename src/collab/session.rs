@@ -765,23 +765,60 @@ fn op_bytes(op: &HwpOp) -> usize {
     serde_json::to_vec(op).map(|v| v.len()).unwrap_or(usize::MAX)
 }
 
-/// meta의 id 표(있으면)로 처음 상태를 만들고 숨은 자료(있으면)를 얹는다. 숨은 자료가 맞지 않으면 얹지 않고
-/// 경고만 남긴다(옛 meta·meta 없음과 같게 연다).
+/// meta의 id 표(있으면)로 처음 상태를 만들고 숨은 자료(있으면)를 얹는다. 숨은 자료가 맞지 않으면 아무것도
+/// 얹지 않고 경고만 남긴다(옛 meta·meta 없음과 같게 연다). 보이는 차이(`show`)는 상태 사본에서 검사를 마친 뒤
+/// 문서에도 반영한다. 그 반영이나 반영 뒤 확인이 실패하면 문서가 반쯤 바뀌었을 수 있어 오류다(시작하지 않는다).
+/// 저장 쪽([`id_table`])이 같은 바이트로 이 길을 이미 끝까지 확인했으니 meta가 조작됐거나 판이 다를 때만 난다.
 fn open_with(core: &mut DocumentCore, meta: &Value) -> Result<(HwpDoc, Vec<String>), String> {
     let mut st = open_ids(core, meta)?;
     let mut warns = Vec::new();
     if let Some(h) = meta.get("hidden") {
-        let keys = Keys::new(&core.document);
-        match hidden::overlay(&mut st, &keys, h) {
-            Ok(l) if l.missing_bins > 0 => warns.push(format!(
-                "{} {}개는 얹지 못했다(되돌리기로 그 그림을 살리지 못한다)",
-                hidden::LOST_BINS, l.missing_bins
-            )),
-            Ok(_) => {}
+        let laid = hidden::overlay(&mut st, &Keys::new(&core.document), h);
+        match laid {
+            Ok(l) => {
+                if l.missing_bins > 0 {
+                    warns.push(format!(
+                        "{} {}개는 얹지 못했다(되돌리기로 그 그림을 살리지 못한다)",
+                        hidden::LOST_BINS, l.missing_bins
+                    ));
+                }
+                land_show(&mut st, core, &l.show).map_err(|e| format!("저장본의 보이는 차이를 반영하지 못했다: {e}"))?;
+            }
             Err(e) => warns.push(format!("저장본 숨은 자료를 쓰지 않았다: {e}")),
         }
     }
     Ok((st, warns))
+}
+
+/// 보이는 차이 `show`를 상태 `st`와 문서에 함께 반영하고, 문서를 다시 잡아 상태와 같은지 본다. 받는 쪽(실제
+/// 문서)과 저장 쪽(버릴 사본)이 같은 길을 탄다. 다시 잡은 것 중 둘은 보지 않는다(받은 변경을 반영한 참가자와
+/// 같은 처지다):
+/// - 저장할 때 다시 재는 표 값: 파일에서 읽은 칸 줄 배치 때문에 다를 수 있다(알려진 편차, 상태 값을 쓴다).
+/// - 누름틀 범위 속성만 바꾸는 글 op: 동시 편집이 만든 상태 중에는 문서가 담지 못하는 범위가 있다
+///   ([`super::story::without_range_attrs`]). 받은 쪽들이 반영 뒤 맞춤으로 보내므로 그 rev 뒤 변경으로 온다.
+fn land_show(st: &mut HwpDoc, core: &mut DocumentCore, show: &[HwpOp]) -> Result<(), String> {
+    if show.is_empty() {
+        return Ok(());
+    }
+    apply_remote(st, core, show)?;
+    let again = capture(&mut st.clone(), core, &mut Counter(SCRATCH_IDS))?;
+    match again.iter().find(|op| !hidden::settle_key(hidden::op_key(op)) && !range_only(op)) {
+        Some(op) => Err(format!("반영한 문서가 상태와 다르다: {}", hidden::op_key(op))),
+        None => Ok(()),
+    }
+}
+
+/// 누름틀 범위 속성(`f`·`fe`·`lf`)만 바꾸는 글 op인가.
+fn range_only(op: &HwpOp) -> bool {
+    use super::story::{K_FIELD, K_FIELD_END, K_LINK_FMT};
+    let HwpOp::Text(t) = op else { return false };
+    t.delta.ops().iter().all(|o| match o {
+        DOp::Retain { attrs, .. } => attrs
+            .iter()
+            .flat_map(|a| a.keys())
+            .all(|k| [K_FIELD, K_FIELD_END, K_LINK_FMT].contains(&k.as_str())),
+        _ => false,
+    })
 }
 
 fn open_ids(core: &mut DocumentCore, meta: &Value) -> Result<HwpDoc, String> {
@@ -824,8 +861,57 @@ pub fn id_table(live: &HwpDoc, snap: &mut DocumentCore) -> Result<(Vec<u64>, hid
         .collect();
     let again = open_state(snap, &mut TableIds(table.iter()))?;
     let keys = Keys::new(&snap.document);
-    let carried = hidden::collect(&again, live, &keys);
+    let mut carried = hidden::collect(&again, live, &keys);
     let mut warns = Vec::new();
+    // 실은 것을 받는 쪽처럼 얹어 확정 상태가 되는지 본다(그림 자료는 저장본에서 만든다).
+    let lay = |c: &hidden::Carried| {
+        let mut m = json!({});
+        hidden::attach(&mut m, c, usize::MAX);
+        let mut probe = again.clone();
+        m.get("hidden").map(|h| hidden::overlay(&mut probe, &keys, h)).transpose().map(|l| (probe, l))
+    };
+    let mut probe = match lay(&carried) {
+        Ok((p, _)) => Some(p),
+        Err(e) => {
+            warns.push(format!("숨은 자료를 다시 얹지 못한다: {e}"));
+            None
+        }
+    };
+    // 저장본에 보이는데 확정 상태와 다른 것(HWPX가 잃는 값 등)은 보이는 차이로 싣는다. 받는 쪽 길(숨은 자료 얹기 →
+    // 사본 검사 → 문서 반영 → 다시 잡기)을 이 버릴 사본으로 끝까지 돌려 확정 상태가 될 때만 싣는다.
+    if let Some(base) = probe.as_ref().filter(|_| !carried.skipped.is_empty()) {
+        carried.show = state_diff(base, live)
+            .into_iter()
+            .filter(|op| {
+                let k = hidden::op_key(op);
+                !k.starts_with(super::formats::K_PREFIX) && !k.starts_with("bin:")
+            })
+            .collect();
+        // 저장본에 바이트가 없는 그림 자료는 어차피 싣지 못한다(따로 경고): 그것만 다른 것은 맞은 것으로 본다.
+        let mut want = live.clone();
+        for k in &carried.lost_bins {
+            want.reg.0.remove(k);
+        }
+        let landed = lay(&carried).and_then(|(mut p, l)| {
+            let show = l.map(|l| l.show).unwrap_or_default();
+            land_show(&mut p, snap, &show)?;
+            if same_but_formats(&p, &want) {
+                Ok(p)
+            } else {
+                Err("확정 상태가 되지 않는다".into())
+            }
+        });
+        match landed {
+            Ok(p) => {
+                carried.skipped.clear();
+                probe = Some(p);
+            }
+            Err(e) => {
+                carried.show.clear();
+                warns.push(format!("보이는 차이 {}개를 싣지 못했다: {e}", carried.skipped.len()));
+            }
+        }
+    }
     if !carried.skipped.is_empty() {
         let head: Vec<&str> = carried.skipped.iter().take(5).map(String::as_str).collect();
         warns.push(format!(
@@ -841,15 +927,10 @@ pub fn id_table(live: &HwpDoc, snap: &mut DocumentCore) -> Result<(Vec<u64>, hid
             carried.lost_bins.len()
         ));
     }
-    // 실은 것을 받는 쪽처럼 얹어 확정 상태가 되는지 본다(그림 자료는 저장본에서 만든다).
-    let mut m = json!({});
-    hidden::attach(&mut m, &carried, usize::MAX);
-    let mut probe = again;
-    match m.get("hidden").map(|h| hidden::overlay(&mut probe, &keys, h)) {
-        Some(Err(e)) => warns.push(format!("숨은 자료를 다시 얹지 못한다: {e}")),
+    match probe {
         // 서식 내용(`k:`)도 확정 상태 것은 다 있어야 한다: 늦게 온 쪽이 숨은 글의 서식을 찾지 못하면 갈라진다.
         // 저장본 서식표에만 있는 것(쓰지 않는 남은 서식)은 더 있어도 된다(내용이 이름이라 무해하다).
-        _ if carried.skipped.is_empty() && carried.lost_bins.is_empty() => {
+        Some(probe) if carried.skipped.is_empty() && carried.lost_bins.is_empty() => {
             let lacking: Vec<&str> = live
                 .reg
                 .0

@@ -685,9 +685,19 @@ impl Wire {
                 p.core.rebuild_derived_state();
                 assert!(drawn == pages(&p.core), "seed {seed}: {c}번 바뀐 곳만 짠 화면이 전체를 다시 짠 화면과 다르다");
             }
-            let hwpx = p.core.source_format == crate::parser::FileFormat::Hwpx;
-            let bytes = if hwpx { p.core.export_hwpx_native() } else { p.core.export_hwp_native() }.unwrap();
-            let mut re = DocumentCore::from_bytes(&bytes).unwrap();
+            if p.core.source_format == crate::parser::FileFormat::Hwpx {
+                // HWPX 파일은 상태 일부(서식 값·개체 레코드 등)를 잃는다: 저장본 meta(hidden show)와 함께 열어야 상태가
+                // 된다. 파일에서 연 문서라 표 높이 편차는 누구에게나 있을 수 있다.
+                let (bytes, meta, _, warns) = p.s.snapshot(&p.core, true).unwrap();
+                assert!(warns.iter().all(|w| w.starts_with(crate::collab::hidden::LOST_BINS)), "seed {seed}: {c}번 HWPX 저장 경고 {warns:?}");
+                let mut re = DocumentCore::from_bytes(&bytes).unwrap();
+                let (opened, _) = open_with(&mut re, &wire(&meta)).unwrap();
+                assert!(covers(&opened, &p.s.confirmed), "seed {seed}: {c}번 HWPX 저장본+meta가 확정 상태가 아니다");
+                let ops = capture(&mut opened.clone(), &mut re, &mut Counter(SCRATCH_IDS)).unwrap();
+                assert!(ops.iter().all(known), "seed {seed}: {c}번 HWPX 저장본 문서가 상태와 다르다 {ops:?}");
+                continue;
+            }
+            let mut re = DocumentCore::from_bytes(&p.core.export_hwp_native().unwrap()).unwrap();
             let ops = capture(&mut p.s.st.clone(), &mut re, &mut Counter(SCRATCH_IDS)).unwrap();
             assert!(
                 ops.is_empty() || (c >= first_late && ops.iter().all(known)),
@@ -733,7 +743,7 @@ fn session_fuzz(
             if saves.chance(1, 6) {
                 let (bytes, meta, _, warns) = p
                     .s
-                    .snapshot(&p.core, false)
+                    .snapshot(&p.core, p.core.source_format == crate::parser::FileFormat::Hwpx)
                     .unwrap_or_else(|e| panic!("seed {seed} step {step}: 저장 {e} (기다림 {})", p.s.waiting()));
                 // 알려진 편차(보고함): 미확정 편집을 걷어 낸 사본의 누름틀 범위 깊이(`f`)와, 저장본을 다시 연 표의
                 // 칸 속성이 확정 상태와 다를 수 있다. 저장은 보이는 문서로 하고 경고만 남긴다(늦은 참여 저장본은 아래
@@ -770,7 +780,7 @@ fn session_fuzz(
                     let pending = p.s.st != p.s.confirmed;
                     let (bytes, meta, rev, warns) = p
                         .s
-                        .snapshot(&p.core, false)
+                        .snapshot(&p.core, p.core.source_format == crate::parser::FileFormat::Hwpx)
                         .unwrap_or_else(|e| panic!("seed {seed} step {step}: 저장본 {e} (미확정 {pending})"));
                     assert!(known(&warns), "seed {seed} step {step}: 저장 경고 {warns:?}");
                     let meta = wire(&meta);
@@ -912,12 +922,22 @@ fn mixed_edit(core: &mut DocumentCore, rng: &mut Rng) {
     };
 }
 
-/// seed 21은 빼 둔다: 미확정 편집이 있을 때 저장하면 저장본 `s:1`의 누름틀 깊이 `f`가 확정 상태와 달라 싣지 못하고
-/// 보이는 문서로 저장한다는 경고가 난다(저장본 숨은 자료에 보이는 차이를 싣는 일에서 다룬다).
 #[test]
 fn session_fuzz_mixed_with_saves() {
-    for seed in (0..30).filter(|s| *s != 21) {
+    for seed in 0..30 {
         session_fuzz(seed..seed + 1, 4, 90, mixed_doc, mixed_edit);
+    }
+}
+
+/// HWPX로 연 혼합 문서(저장본도 HWPX). 저장본이 잃는 보이는 값은 hidden `show`로 늦게 온 쪽에 간다.
+fn mixed_hwpx_doc() -> DocumentCore {
+    DocumentCore::from_bytes(&mixed_doc().export_hwpx_native().unwrap()).unwrap()
+}
+
+#[test]
+fn session_fuzz_hwpx_with_saves() {
+    for seed in 0..30 {
+        session_fuzz(seed..seed + 1, 4, 90, mixed_hwpx_doc, mixed_edit);
     }
 }
 
@@ -1430,7 +1450,7 @@ fn hidden_pictures_travel_by_reference() {
 
     // 저장본에 없는 그림 자료 열쇠: 얹지 못한 수만 경고한다.
     let mut m = meta.clone();
-    m["hidden"] = json!({ "n": 1, "ops": [], "bins": ["bin:00112233445566778899aabbccddeeff"] });
+    m["hidden"] = json!({ "v": 2, "n": 1, "ops": [], "bins": ["bin:00112233445566778899aabbccddeeff"] });
     let mut core = DocumentCore::from_bytes(&bytes).unwrap();
     let mut s = Session::start(&mut core, rev, Some(0), &m, false).unwrap();
     let warns = s.take_warns();
@@ -1820,4 +1840,145 @@ fn big_document_timing() {
     eprintln!("편집기 글 넣기: 가운데 {:?} (최소 {:?}, 최대 {:?})", typed[3], typed[0], typed[6]);
     eprintln!("키 하나 잡기: 가운데 {:?} (최소 {:?}, 최대 {:?})", keys[3], keys[0], keys[6]);
     eprintln!("받은 변경 하나: 가운데 {:?} (최소 {:?}, 최대 {:?})", applies[3], applies[0], applies[6]);
+}
+
+// ───── 보이는 차이(meta hidden.show) ─────
+
+/// 숨은 자료 fixture의 hidden에 `show`를 넣는다(`n`도 맞춘다).
+fn with_show(h: &Value, show: &[HwpOp]) -> Value {
+    let mut h = h.clone();
+    h["show"] = wire_out(show);
+    h["n"] = json!(
+        h["ops"].as_array().map_or(0, Vec::len) + h["bins"].as_array().map_or(0, Vec::len) + show.len()
+    );
+    h
+}
+
+/// 본문 첫 구역 글 열쇠.
+fn first_body(st: &HwpDoc) -> String {
+    crate::collab::engine::body_key(st.seq_ids(crate::collab::engine::SECS)[0])
+}
+
+/// 보이는 차이 조작: 형식 오류·개수 불일치·서식 열쇠 위조·크기 초과·형식 번호. 사본 검사에서 걸리면 아무것도
+/// 덮지 않는다(숨은 자료까지 버린다).
+#[test]
+fn a_tampered_show_is_refused_whole() {
+    let (bytes, meta, rev, base) = hidden_fixture();
+    let h = meta["hidden"].clone();
+    let body = first_body(&base);
+    let insert = |d: Delta| text_op(&body, d);
+    // 글자 모양 열쇠를 지어낸 글.
+    let forged_attr = {
+        let mut a = craft_collab_ot::text::Attrs::new();
+        a.insert(crate::collab::story::K_CHAR.into(), json!("cs.00000000000000000000000000000000"));
+        insert(Delta::new().insert("가", Some(a)))
+    };
+    // 서식 내용 열쇠를 show로 넣으려는 것(서식은 해시를 보는 ops로만 온다).
+    let forged_reg = HwpOp::Reg(RegOp::set("k:cs.00000000000000000000000000000000".to_string(), json!({})));
+    let mut oversize = with_show(&h, &[]);
+    oversize["show"] = json!(vec![json!({ "t": "reg", "key": "o:1", "v": 1 }); 100_001]);
+    oversize["n"] = json!(100_001 + h["ops"].as_array().unwrap().len() + h["bins"].as_array().map_or(0, Vec::len));
+    let cases: Vec<(&str, Value, &str)> = vec![
+        ("show 배열 아님", { let mut h = with_show(&h, &[]); h["show"] = json!({}); h }, "show가 배열이 아니다"),
+        ("show op 꼴", { let mut h = with_show(&h, &[]); h["show"] = json!([{ "bogus": 1 }]); h["n"] = json!(h["n"].as_u64().unwrap() + 1); h }, "show를 읽지 못했다"),
+        ("구역 목록", with_show(&h, &[HwpOp::Seq(KeyedSeq { key: crate::collab::engine::SECS.into(), op: SeqOp::Del { i: 0, id: 1 } })]), "show 열쇠 꼴: secs"),
+        ("show 개수", { let mut h = with_show(&h, &[forged_attr.clone()]); h["n"] = json!(h["n"].as_u64().unwrap() - 1); h }, "개수가 맞지 않는다"),
+        ("서식 열쇠 위조(글)", with_show(&h, &[forged_attr]), "없는 서식"),
+        ("서식 열쇠 위조(레지스터)", with_show(&h, &[forged_reg]), "show 열쇠 꼴: k:"),
+        ("크기 초과", oversize, "개수가 맞지 않는다"),
+        ("글 길이 넘침", with_show(&h, &[insert(Delta::new().retain(1_000_000, None).insert("가", None))]), "hidden.show op"),
+        ("형식 번호 없음", { let mut h = h.clone(); h.as_object_mut().unwrap().remove("v"); h }, "형식 번호"),
+        ("형식 번호 1", { let mut h = h.clone(); h["v"] = json!(1); h }, "형식 번호"),
+    ];
+    for (why, bad, reason) in cases {
+        let mut m = meta.clone();
+        m["hidden"] = bad;
+        let mut core = DocumentCore::from_bytes(&bytes).unwrap();
+        let before = texts(&core);
+        let mut s = Session::start(&mut core, rev, Some(0), &m, false)
+            .unwrap_or_else(|e| panic!("{why}: 열지 못함 {e}"));
+        let warns = s.take_warns();
+        assert!(
+            warns.iter().any(|w| w.contains("숨은 자료를 쓰지 않았다") && w.contains(reason)),
+            "{why}: {warns:?}"
+        );
+        assert_eq!(s.st, base, "{why}: 아무것도 덮지 않는다");
+        assert_eq!(texts(&core), before, "{why}: 문서도 그대로");
+    }
+}
+
+/// 상태 사본 검사는 지나도 문서에 반영하지 못하는 보이는 차이(모르는 개체)는 문서가 반쯤 바뀌었을 수 있어
+/// 시작하지 않는다(갈라진 채 편집하지 않게). 까닭은 오류에 남는다(호스트가 console에 적고 안내는 그대로).
+#[test]
+fn a_show_that_cannot_reach_the_document_stops_the_start() {
+    let (bytes, meta, rev, base) = hidden_fixture();
+    let body = first_body(&base);
+    let odd = text_op(&body, Delta::new().insert_embed(json!({ "k": "zz", "o": 9_999 }), None));
+    let mut m = meta.clone();
+    m["hidden"] = with_show(&meta["hidden"], &[odd]);
+    let mut core = DocumentCore::from_bytes(&bytes).unwrap();
+    let e = Session::start(&mut core, rev, Some(0), &m, false).err().expect("시작하지 않는다");
+    assert!(e.contains("보이는 차이를 반영하지 못했다"), "{e}");
+}
+
+/// show를 모르는(형식 번호 전) 참가자는 개수가 맞지 않아 hidden 전체를 버린다: `n`은 show까지 센다.
+#[test]
+fn a_reader_without_show_drops_hidden_that_has_it() {
+    let (bytes, meta, rev, base) = hidden_fixture();
+    let body = first_body(&base);
+    let show = [text_op(&body, Delta::new().insert("가", None))];
+    let h = with_show(&meta["hidden"], &show);
+    let n = h["n"].as_u64().unwrap() as usize;
+    assert_ne!(n, h["ops"].as_array().unwrap().len() + h["bins"].as_array().map_or(0, Vec::len));
+    // show를 모르는 참가자가 보는 꼴(show를 읽지 않고 ops·bins만 센다).
+    let mut old = h.clone();
+    old.as_object_mut().unwrap().remove("show");
+    let mut m = meta.clone();
+    m["hidden"] = old;
+    let mut core = DocumentCore::from_bytes(&bytes).unwrap();
+    let mut s = Session::start(&mut core, rev, Some(0), &m, false).unwrap();
+    assert!(s.take_warns().iter().any(|w| w.contains("개수가 맞지 않는다")));
+    assert_eq!(s.st, base);
+}
+
+/// 저장본이 잃은 보이는 차이를 싣고 늦게 온 쪽이 그것을 문서에 반영한다: 저장한 뒤 넣은 글은 저장본에 없지만
+/// show로 실려 늦게 온 쪽 문서에도 생긴다.
+#[test]
+fn a_late_joiner_lands_the_visible_difference() {
+    let mut core = mixed_hwpx_doc();
+    let bytes = core.export_hwpx_native().unwrap();
+    let mut st = Session::start(&mut core, 0, Some(0), &Value::Null, false).unwrap().st;
+    core.insert_text_native(0, 0, 0, "보임").unwrap();
+    capture(&mut st, &mut core, &mut Counter(SCRATCH_IDS)).unwrap();
+    let mut snap = DocumentCore::from_bytes(&bytes).unwrap();
+    let (ids, carried, warns) = id_table(&st, &mut snap).unwrap();
+    assert!(warns.is_empty(), "{warns:?}");
+    assert!(!carried.show.is_empty(), "보이는 차이를 싣는다");
+    let mut meta = json!({ "ids": ids });
+    assert!(hidden::attach(&mut meta, &carried, hidden::META_LIMIT));
+    let meta = wire(&meta);
+    let mut late = DocumentCore::from_bytes(&bytes).unwrap();
+    let mut s = Session::start(&mut late, 0, Some(0), &meta, false).unwrap();
+    assert!(s.take_warns().is_empty());
+    assert!(covers(&s.st, &st), "확정 상태와 같다");
+    assert_eq!(texts(&late), texts(&core), "문서도 같다");
+}
+
+/// 저장 쪽 확인 실패: 사본에 반영하지 못하는 보이는 차이는 싣지 않고 경고한다(저장은 보이는 문서로 한다).
+#[test]
+fn a_visible_difference_that_cannot_land_is_not_carried() {
+    let mut core = mixed_hwpx_doc();
+    let bytes = core.export_hwpx_native().unwrap();
+    let mut st = Session::start(&mut core, 0, Some(0), &Value::Null, false).unwrap().st;
+    // 본문 끝(마지막 문단 끝 앞)에 모르는 개체: 다른 개체의 id 맞춤은 그대로다.
+    let body = first_body(&st);
+    let story = st.story(&body);
+    let end = story.target_len() - story.ops().last().unwrap().len();
+    let odd = text_op(&body, Delta::new().retain(end, None).insert_embed(json!({ "k": "zz", "o": 9_999 }), None));
+    st.apply(&odd).unwrap();
+    let mut snap = DocumentCore::from_bytes(&bytes).unwrap();
+    let (_, carried, warns) = id_table(&st, &mut snap).unwrap();
+    assert!(warns.iter().any(|w| w.contains("보이는 차이") && w.contains("싣지 못했다")), "{warns:?}");
+    assert!(carried.show.is_empty());
+    assert!(!carried.skipped.is_empty());
 }
