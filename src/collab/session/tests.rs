@@ -601,7 +601,15 @@ impl Wire {
                 "hwpcraft:collab-changed" => {
                     assert!(!read_only, "보기 전용이 편집을 보냈다");
                     assert_eq!(m["kind"], "ops");
-                    self.log.push((m["baseRev"].as_u64().unwrap(), c, m));
+                    // 실제 서버(doc-sync)처럼 알린 floor 밑에 기댄 변경은 받지 않는다: 다른 참가자는 그 변환 재료를
+                    // 이미 버렸다. 편집기는 stale을 받으면 지금 rev에서 다시 낸다.
+                    let base = m["baseRev"].as_u64().unwrap();
+                    if base < self.floor {
+                        let r = json!({ "type": "hwpcraft:collab-reject", "seq": m["seq"], "reason": "stale" });
+                        p.s.message(&mut p.core, &wire(&r), 0.0);
+                        continue;
+                    }
+                    self.log.push((base, c, m));
                 }
                 t => panic!("뜻밖의 메시지 {t}"),
             }
