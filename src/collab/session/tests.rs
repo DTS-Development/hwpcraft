@@ -772,11 +772,18 @@ fn session_fuzz(
                     .s
                     .snapshot(&p.core, p.core.source_format == crate::parser::FileFormat::Hwpx)
                     .unwrap_or_else(|e| panic!("seed {seed} step {step}: 저장 {e} (기다림 {})", p.s.waiting()));
-                // 알려진 편차(보고함): 미확정 편집을 걷어 낸 사본의 누름틀 범위 깊이(`f`)와, 저장본을 다시 연 표의
-                // 칸 속성이 확정 상태와 다를 수 있다. 저장은 보이는 문서로 하고 경고만 남긴다(늦은 참여 저장본은 아래
-                // 11번에서 그대로 엄격히 본다).
+                // 경고가 난 저장본(보이는 차이를 싣지 못함)으로 늦게 오면 그 사람의 상태는 확정 상태와 갈라진다(core
+                // W2, 결정 대기). 갈라지는 열쇠는 경고에 적힌 것과 그 글이 쓰는 서식 내용(`k:`)뿐이어야 한다. 12-10 head
+                // 퍼즈 다섯 줄 저장 2,391번 중 경고는 objects seed 13 한 장면(메모 번호 다시 매김, 미확정 중)뿐이다.
                 if !known(&warns) {
                     eprintln!("seed {seed} step {step}: 저장 경고 {warns:?} (미확정 {})", p.s.st != p.s.confirmed);
+                    let opened = open_with(&mut DocumentCore::from_bytes(&bytes).unwrap(), &wire(&meta)).unwrap().0;
+                    let said = warns.join(" ");
+                    for op in state_diff(&opened, &p.s.confirmed) {
+                        let k = crate::collab::hidden::op_key(&op);
+                        let fmt = k.starts_with(crate::collab::formats::K_PREFIX);
+                        assert!(fmt || said.contains(k), "seed {seed} step {step}: 경고에 없는 열쇠 {k}가 갈라진다 {warns:?}");
+                    }
                 }
                 assert!(DocumentCore::from_bytes(&bytes).is_ok());
                 assert!(serde_json::to_vec(&meta).unwrap().len() <= crate::collab::hidden::META_LIMIT);
@@ -802,8 +809,8 @@ fn session_fuzz(
                     let k = 1 + rng.below(3);
                     w.deliver(c, p, k);
                 }
-                11 if room && !p.s.waiting() && !ro[c] => {
-                    // 늦게 들어온다: 남의 확정 저장본으로 열고 그 rev부터 받는다.
+                11 if room && !ro[c] => {
+                    // 늦게 들어온다: 남의 확정 저장본으로 열고 그 rev부터 받는다(그쪽이 id를 기다리는 중이어도).
                     let pending = p.s.st != p.s.confirmed;
                     let (bytes, meta, rev, warns) = p
                         .s
