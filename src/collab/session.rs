@@ -120,6 +120,9 @@ pub struct Session {
     pub hist: History,
     pool: IdPool,
     read_only: bool,
+    /// 보기 전용이 받은 변경 뒤 맞춤을 상태에만 반영했다(보내지 않았다). 편집하는 쪽이 같은 맞춤을 보내오므로
+    /// 다음 변경을 받기 전에 확정 상태로 되돌리고 받은 뒤 다시 잡는다(맞춤이 두 번 들어가지 않게).
+    view_fix: bool,
     /// 호스트로 보낼 메시지.
     outbox: Vec<Value>,
     /// 사용자에게 보일 안내.
@@ -167,6 +170,7 @@ impl Session {
             hist: History::default(),
             pool: IdPool::default(),
             read_only,
+            view_fix: false,
             outbox: Vec::new(),
             notices: Vec::new(),
             warns,
@@ -494,6 +498,15 @@ impl Session {
         };
         let mut applied = false;
         let mut moved = false;
+        if self.view_fix {
+            let back = state_diff(&self.st, &self.confirmed);
+            if let Err(err) = apply_remote(&mut self.st, core, &back) {
+                return self.resync(&format!("보기 전용 맞춤을 되돌리지 못했다: {err}"));
+            }
+            shift(&mut self.tracked, &back);
+            self.view_fix = false;
+            applied = true;
+        }
         for c in changes {
             let rev = c.get("rev").and_then(Value::as_u64);
             let ops = c.pointer("/data/ops").cloned().and_then(wire_in);
@@ -578,7 +591,9 @@ impl Session {
         if !fix.is_empty() {
             shift(&mut self.tracked, &fix);
             self.hist.rebase(&fix);
-            if !self.read_only {
+            if self.read_only {
+                self.view_fix = true;
+            } else {
                 self.sc.local_edit(fix);
             }
         }

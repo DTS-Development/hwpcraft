@@ -935,7 +935,8 @@ fn mixed_edit(core: &mut DocumentCore, rng: &mut Rng) {
 #[test]
 fn session_fuzz_mixed_with_saves() {
     // 83: 저장본 서식표에만 있는 서식(`k:`)을 숨은 자료가 지우고, show를 반영한 뒤 다시 잡을 때 그 `k:`는 보지 않는다.
-    for seed in (0..30).chain([83]) {
+    // 114: 보기 전용이 혼자 잡은 맞춤을 편집하는 쪽이 보낸 같은 맞춤과 겹쳐 넣지 않는다.
+    for seed in (0..30).chain([83, 114]) {
         session_fuzz(seed..seed + 1, 4, 90, mixed_doc, mixed_edit);
     }
 }
@@ -1310,6 +1311,30 @@ fn hidden_fixture() -> (Vec<u8>, Value, u64, HwpDoc) {
     let mut core = DocumentCore::from_bytes(&bytes).unwrap();
     let base = Session::start(&mut core, rev, Some(0), &plain, false).unwrap().st;
     (bytes, meta, rev, base)
+}
+
+/// 보기 전용은 받은 변경 뒤 맞춤(빈 칸에 문단 하나 등)을 상태에만 반영하고 보내지 않는다. 편집하는 쪽이 같은 맞춤을
+/// 보내오면 그것을 두 번 넣지 않고 확정 상태와 같아야 한다(혼합 퍼즈 seed 114).
+#[test]
+fn a_viewer_does_not_double_a_fix_that_an_editor_sends() {
+    let (mut w, mut peers) = group(2, mixed_doc);
+    peers.push(peer(mixed_doc(), 0, &Value::Null, true));
+    w.seen.push(0);
+    // 칸 글을 통째로 지우는 변경(문서는 칸에 문단 하나를 남기므로 받은 쪽마다 맞춤이 생긴다).
+    let st = &peers[0].s.st;
+    let cell = st.text.0.keys().find(|k| k.starts_with("c:")).unwrap().clone();
+    let mut d = Delta::new();
+    d.push(DOp::Delete(st.story(&cell).target_len()));
+    let wipe = json!({ "seq": 1, "data": { "ops": wire_out(&[text_op(&cell, d)]) } });
+    w.log.push((0, 99, wipe));
+    // 보기 전용이 먼저 받아 맞춤을 혼자 잡는다. 그 뒤 편집하는 쪽이 같은 맞춤을 보낸다.
+    w.deliver(2, &mut peers[2], 1);
+    healthy(&mut peers[2], 0, "보기 전용 받기");
+    w.deliver(1, &mut peers[1], usize::MAX);
+    w.collect(1, &mut peers[1], false);
+    assert_eq!(w.log.len(), 2, "편집하는 쪽이 맞춤을 보낸다");
+    sync(&mut w, &mut peers, 3);
+    assert_eq!(peers[2].s.st.canon(), peers[2].s.confirmed.canon(), "보기 전용 상태 = 확정 상태");
 }
 
 /// 저장본 서식표에는 확정 상태에 없는 서식(미확정 편집이 만든 것 — 저장할 때 걷어 내도 서식표에는 남는다)이 있을
