@@ -20,7 +20,7 @@ use super::section::{put_section, sec_of, sec_props, sec_reg, sec_refs, sec_valu
 use super::state::{text_op, HwpDoc, HwpOp, IdGen, KeyedSeq};
 use super::story::{obj_ids, obj_kinds, obj_order, paras_to_delta, K_CHAR, K_PARA};
 use super::table::{
-    capture_tables, cell_key, cell_story, check_growth, check_nest, check_size, obj_keys, table_keys, table_of, Layout, Project,
+    capture_tables, cell_key, cell_story, check_nest, check_size, obj_keys, table_keys, table_of, Layout, Project,
 };
 use crate::document_core::DocumentCore;
 use crate::model::control::Control;
@@ -428,8 +428,6 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
     let mut objs = BTreeSet::new();
     let mut notes = false;
     let mut secs = BTreeSet::new();
-    // 행·열 목록을 바꾼 표마다 받기 전 칸 수(한 번에 키우는 칸 수 상한).
-    let mut grow = HashMap::new();
     for op in ops {
         // 구역 목록은 잡을 때도 싣지 않는다(capture_step). 받은 것이 바꾸려 하면 문서와 어긋나니 받지 않는다.
         if op_key(op) == SECS {
@@ -484,9 +482,6 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
                 if table.is_none() {
                     inner.insert(t.key.clone());
                 }
-            }
-            if let (Some(tid), HwpOp::Seq(_)) = (table, op) {
-                grow.entry(tid).or_insert_with(|| super::table::cells(st, tid));
             }
             let n = note_count(&st.story(key));
             st.apply(op).map_err(|e| e.to_string())?;
@@ -578,7 +573,6 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
         made.extend(built_objs);
         refresh(core, si, changed);
     }
-    check_growth(st, &grow)?;
     // 개체를 담는 글이나 행·열(숨은 칸이 다시 보임)을 받았으면 문서 전체 깊이를 다시 잰다(묶음을 나눠 깊게 쌓기).
     let nests = ops.iter().any(|op| match op {
         HwpOp::Text(t) => !obj_ids(&t.delta).is_empty(),

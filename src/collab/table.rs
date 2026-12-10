@@ -768,16 +768,44 @@ pub fn check_size(st: &HwpDoc, key: &str) -> Result<(), String> {
 /// 받는 단위(변경 하나·hidden 하나)마다 늘어난 칸을 더한다. 편집기 명령 하나(표 만들기·줄 여럿 넣기)는 이보다 작다.
 pub const MAX_GROW_CELLS: usize = 1 << 16;
 
-/// 표 `tid`의 칸 수(행 수 × 열 수).
-pub fn cells(st: &HwpDoc, tid: u64) -> usize {
-    let len = |k: String| st.seqs.get(&k).map_or(0, |s| s.0.len());
-    len(format!("rows:{tid}")).saturating_mul(len(format!("cols:{tid}")))
+#[cfg(test)]
+thread_local! {
+    /// 시험이 작은 표로 상한을 넘겨 보도록 낮추는 값.
+    pub static GROW_CAP: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_GROW_CELLS) };
 }
 
-/// `before`(표마다 받기 전 칸 수)에서 지금 `st`까지 늘어난 칸의 합이 [`MAX_GROW_CELLS`] 안인지.
-pub fn check_growth(st: &HwpDoc, before: &HashMap<u64, usize>) -> Result<(), String> {
-    let grown: usize = before.iter().map(|(&t, &b)| cells(st, t).saturating_sub(b)).sum();
-    if grown > MAX_GROW_CELLS {
+fn max_grow() -> usize {
+    #[cfg(test)]
+    return GROW_CAP.with(|c| c.get());
+    #[cfg(not(test))]
+    MAX_GROW_CELLS
+}
+
+/// 받은 `ops`를 `st`에 얹으면 표들에 더해지는 칸 수가 [`MAX_GROW_CELLS`] 안인지, 얹기 전에 본다. 행·열 넣기만
+/// 세고 지우기는 빼지 않는다(위 끝). 받은 변경과 저장본 숨은 자료·show에만 건다: 내 편집을 되돌리는 것(되돌리기,
+/// 저장본 만들기, 다시 열기)은 이미 내 문서에 있던 칸을 돌려놓는 것이라 걸지 않는다.
+pub fn check_growth(st: &HwpDoc, ops: &[HwpOp]) -> Result<(), String> {
+    let mut add: HashMap<&str, (usize, usize)> = HashMap::new();
+    for op in ops {
+        let HwpOp::Seq(KeyedSeq { key, op: SeqOp::Ins { .. } }) = op else { continue };
+        if let Some(t) = key.strip_prefix("rows:") {
+            add.entry(t).or_default().0 += 1;
+        } else if let Some(t) = key.strip_prefix("cols:") {
+            add.entry(t).or_default().1 += 1;
+        }
+    }
+    let len = |k: String| st.seqs.get(&k).map_or(0, |s| s.0.len());
+    let mut grown = 0usize;
+    for (t, (r, c)) in &add {
+        let (nr, nc) = (len(format!("rows:{t}")), len(format!("cols:{t}")));
+        let (mr, mc) = (nr + r, nc + c);
+        // 표 하나의 상한을 넘으면 그 말로 거절한다(얹은 뒤 `check_size`와 같은 말).
+        if mr > MAX_LINES || mc > MAX_LINES || mr.saturating_mul(mc) > MAX_CELLS {
+            return Err(format!("받은 표가 너무 크다({mr}행 {mc}열)"));
+        }
+        grown += mr * mc - nr * nc;
+    }
+    if grown > max_grow() {
         return Err(format!("받은 변경이 표를 한 번에 너무 키운다(칸 {grown}개)"));
     }
     Ok(())

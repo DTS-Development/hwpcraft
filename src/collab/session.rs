@@ -26,7 +26,7 @@ use super::history::History;
 use super::object::{inner_key, inner_owner};
 use super::state::{text_op, Counter, HwpDoc, HwpOp, IdGen, KeyedSeq};
 use super::story::{obj_ids, obj_kinds};
-use super::table::{cell_key, cols_key, rows_key, Layout};
+use super::table::{cell_key, check_growth, cols_key, rows_key, Layout};
 use crate::document_core::DocumentCore;
 
 /// 메시지 접두어.
@@ -545,7 +545,7 @@ impl Session {
                 continue;
             }
             self.touched = true;
-            if let Err(err) = apply_remote(&mut self.st, core, &r.local) {
+            if let Err(err) = check_growth(&self.st, &r.local).and_then(|()| apply_remote(&mut self.st, core, &r.local)) {
                 return self.resync(&format!("받은 변경을 반영하지 못했다: {err}"));
             }
             shift(&mut self.tracked, &r.local);
@@ -829,6 +829,7 @@ fn land_show(st: &mut HwpDoc, core: &mut DocumentCore, show: &[HwpOp]) -> Result
     if show.is_empty() {
         return Ok(());
     }
+    check_growth(st, show)?;
     apply_remote(st, core, show)?;
     let again = capture(&mut st.clone(), core, &mut Counter(SCRATCH_IDS))?;
     // 서식 내용(`k:`) set은 보지 않는다: 잡기는 서식표 항목 중 상태에 없는 것을 모두 내는데, 숨은 자료가

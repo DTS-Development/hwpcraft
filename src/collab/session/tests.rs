@@ -1019,6 +1019,24 @@ fn table_of(core: &DocumentCore) -> (usize, usize, u16, u16) {
     (pi, ci, t.row_count, t.col_count)
 }
 
+/// 한 번에 키우는 칸 수 상한은 받은 자료에만 건다: 내 미확정 행 지우기를 되돌려 저장본을 만들거나, 내 행 지우기를
+/// 되돌리는 것은 상한보다 많은 칸을 다시 넣어도 된다(sec S3).
+#[test]
+fn my_own_row_delete_is_not_held_to_the_growth_cap() {
+    crate::collab::table::GROW_CAP.with(|c| c.set(2));
+    let (mut w, mut peers) = group(1, crate::collab::table::tests::table_doc);
+    let (pi, ci, ..) = table_of(&peers[0].core);
+    act(&mut w, 0, &mut peers[0], |c| {
+        c.delete_table_row_native(0, pi, ci, 1).unwrap();
+    });
+    assert!(peers[0].s.sc.has_pending(), "행 지우기를 쥐었다");
+    let saved = peers[0].s.snapshot(&peers[0].core, false);
+    undo_now(&mut w, 0, &mut peers[0], false);
+    crate::collab::table::GROW_CAP.with(|c| c.set(crate::collab::table::MAX_GROW_CELLS));
+    saved.expect("미확정 행 지우기가 있어도 저장한다");
+    assert_eq!(table_of(&peers[0].core).2, 2, "되돌리면 행이 돌아온다");
+}
+
 #[test]
 fn my_cell_edit_vs_their_row_delete_then_my_undo() {
     for mine_first in [true, false] {
@@ -1847,7 +1865,7 @@ fn a_bad_id_table_is_refused() {
 #[test]
 fn a_hostile_change_is_refused_without_a_panic() {
     type Evil = fn(&HwpDoc) -> HwpDoc;
-    let cases: [(&str, fn() -> DocumentCore, Evil, &str); 6] = [
+    let cases: [(&str, fn() -> DocumentCore, Evil, &str); 7] = [
         ("너무 큰 표", crate::collab::table::tests::table_doc, |st| {
             let mut e = st.clone();
             let (_, tid) = table_embed(st);
@@ -1865,6 +1883,21 @@ fn a_hostile_change_is_refused_without_a_panic() {
                 let v = line.0[0].1.clone();
                 line.0.extend((0..300).map(|i| (from + i, v.clone())));
             }
+            e
+        }, "한 번에 너무 키운다"),
+        ("큰 새 표", crate::collab::table::tests::table_doc, |st| {
+            let mut e = st.clone();
+            let (embed, tid) = table_embed(st);
+            let nid = 950_000_000;
+            copy_table(&mut e, tid, nid, 100_000_000);
+            for (k, from) in [(rows_key(nid), 960_000_000u64), (format!("cols:{nid}"), 970_000_000)] {
+                let line = e.seqs.get_mut(&k).unwrap();
+                let v = line.0[0].1.clone();
+                line.0.extend((0..300).map(|i| (from + i, v.clone())));
+            }
+            let body = body_key(st.seq_ids(SECS)[0]);
+            let d = with_table(&e.story(&body), &embed, nid);
+            e.text.0.insert(body, d);
             e
         }, "한 번에 너무 키운다"),
         ("구역 늘리기", doc, |st| {
