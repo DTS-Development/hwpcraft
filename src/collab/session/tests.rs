@@ -1549,6 +1549,20 @@ fn a_tampered_hidden_meta_is_refused_whole() {
         h["ops"] = wire_out(&ops);
         h
     };
+    // 상한 안이지만 숨은 표를 한 번에 9만 칸으로 짓는 op(sec S3).
+    let grown_table = {
+        let line = |k: &str, n: u64, from: u64| -> Vec<HwpOp> {
+            (0..n)
+                .map(|i| HwpOp::Seq(KeyedSeq { key: format!("{k}:900001"), op: SeqOp::Ins { i: i as usize, id: from + i, v: json!({}) } }))
+                .collect()
+        };
+        let mut ops = line("rows", 300, 900_002);
+        ops.extend(line("cols", 300, 910_002));
+        let mut h = h.clone();
+        h["n"] = json!(ops.len() + h["bins"].as_array().map_or(0, Vec::len));
+        h["ops"] = wire_out(&ops);
+        h
+    };
     // 숨은 표 행 하나에 방 id 범위 밖 id: 연 쪽의 임대 청을 막는다(sec W3).
     let far_id = {
         let op = HwpOp::Seq(KeyedSeq { key: "rows:900001".into(), op: SeqOp::Ins { i: 0, id: 1 << 60, v: json!({}) } });
@@ -1560,6 +1574,7 @@ fn a_tampered_hidden_meta_is_refused_whole() {
     let cases: Vec<(&str, Value, &str)> = vec![
         ("객체가 아님", json!("x"), "객체가 아니다"),
         ("큰 숨은 표", huge_table, "너무 크다"),
+        ("숨은 표 한 번에 키우기", grown_table, "한 번에 너무 키운다"),
         ("보이는 표 비우기", emptied, "보이는 자료를 바꾼다"),
         ("방 밖 id", far_id, "방 밖 id"),
         ("쓰는 서식 지우기", used_format, "쓰는 서식"),
@@ -1832,7 +1847,7 @@ fn a_bad_id_table_is_refused() {
 #[test]
 fn a_hostile_change_is_refused_without_a_panic() {
     type Evil = fn(&HwpDoc) -> HwpDoc;
-    let cases: [(&str, fn() -> DocumentCore, Evil, &str); 5] = [
+    let cases: [(&str, fn() -> DocumentCore, Evil, &str); 6] = [
         ("너무 큰 표", crate::collab::table::tests::table_doc, |st| {
             let mut e = st.clone();
             let (_, tid) = table_embed(st);
@@ -1841,6 +1856,17 @@ fn a_hostile_change_is_refused_without_a_panic() {
             rows.0.extend((0..crate::collab::table::MAX_LINES as u64 + 10).map(|i| (800_000_000 + i, v.clone())));
             e
         }, "너무 크다"),
+        // 상한(MAX_CELLS) 안이지만 변경 하나로 칸을 9만 개 넘게 늘린다(sec S3).
+        ("한 번에 크게 키우기", crate::collab::table::tests::table_doc, |st| {
+            let mut e = st.clone();
+            let (_, tid) = table_embed(st);
+            for (k, from) in [(format!("rows:{tid}"), 800_000_000u64), (format!("cols:{tid}"), 810_000_000)] {
+                let line = e.seqs.get_mut(&k).unwrap();
+                let v = line.0[0].1.clone();
+                line.0.extend((0..300).map(|i| (from + i, v.clone())));
+            }
+            e
+        }, "한 번에 너무 키운다"),
         ("구역 늘리기", doc, |st| {
             let mut e = st.clone();
             let sid = st.seq_ids(SECS)[0];

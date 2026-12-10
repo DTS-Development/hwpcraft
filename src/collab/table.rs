@@ -763,6 +763,26 @@ pub fn check_size(st: &HwpDoc, key: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 받은 변경 하나(묶음)나 숨은 자료가 표들을 한 번에 키울 수 있는 칸 수 상한. 이미 있는 표의 크기는 보지 않는다
+/// ([`MAX_CELLS`]까지 큰 표도 연다). 행·열 op 하나는 원소 하나라서 op마다 세면 행·열을 한 줄씩 보내 막지 못하니,
+/// 받는 단위(변경 하나·hidden 하나)마다 늘어난 칸을 더한다. 편집기 명령 하나(표 만들기·줄 여럿 넣기)는 이보다 작다.
+pub const MAX_GROW_CELLS: usize = 1 << 16;
+
+/// 표 `tid`의 칸 수(행 수 × 열 수).
+pub fn cells(st: &HwpDoc, tid: u64) -> usize {
+    let len = |k: String| st.seqs.get(&k).map_or(0, |s| s.0.len());
+    len(format!("rows:{tid}")).saturating_mul(len(format!("cols:{tid}")))
+}
+
+/// `before`(표마다 받기 전 칸 수)에서 지금 `st`까지 늘어난 칸의 합이 [`MAX_GROW_CELLS`] 안인지.
+pub fn check_growth(st: &HwpDoc, before: &HashMap<u64, usize>) -> Result<(), String> {
+    let grown: usize = before.iter().map(|(&t, &b)| cells(st, t).saturating_sub(b)).sum();
+    if grown > MAX_GROW_CELLS {
+        return Err(format!("받은 변경이 표를 한 번에 너무 키운다(칸 {grown}개)"));
+    }
+    Ok(())
+}
+
 /// 개체가 개체를 담는 깊이 상한. 실제 문서는 표 속 표·글상자 속 표가 몇 겹이면 끝난다. 받은 상태가
 /// 개체를 제 안에 담거나(고리) 끝없이 담으면 이 깊이에서 받지 않는다.
 pub const MAX_NEST: usize = 32;

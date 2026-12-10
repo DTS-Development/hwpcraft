@@ -216,6 +216,11 @@ pub fn overlay(st: &mut HwpDoc, keys: &Keys, hidden: &Value) -> Result<Laid, Str
         return Err("hidden이 보이는 개체를 바꾼다".into());
     }
     let touched: BTreeSet<&str> = ops.iter().map(op_key).collect();
+    let grow: std::collections::HashMap<u64, usize> = touched
+        .iter()
+        .filter_map(|k| crate::collab::table::table_of(st, k).filter(|_| k.starts_with("rows:") || k.starts_with("cols:")))
+        .map(|t| (t, crate::collab::table::cells(st, t)))
+        .collect();
     for k in touched.iter().filter(|k| k.starts_with("rows:") || k.starts_with("cols:")) {
         // 받은 op와 같은 표 크기 상한: 숨은 표도 show·되돌리기로 문서에 나올 수 있다.
         crate::collab::table::check_size(&next, k)?;
@@ -224,6 +229,7 @@ pub fn overlay(st: &mut HwpDoc, keys: &Keys, hidden: &Value) -> Result<Laid, Str
             return Err(format!("hidden이 {k}에 같은 id를 두 번 넣는다"));
         }
     }
+    crate::collab::table::check_growth(&next, &grow)?;
     let mut missing = 0;
     for k in &bin_keys {
         if next.reg.0.contains_key(k.as_str()) {
