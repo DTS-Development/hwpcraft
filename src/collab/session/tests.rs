@@ -1188,6 +1188,41 @@ fn memo_ids(core: &DocumentCore) -> Vec<u32> {
         .collect()
 }
 
+/// 둘이 동시에 메모를 넣으면 같은 번호를 받는다. 받은 쪽이 뒤 메모 번호를 고쳐 보내기 전(미확정)에 저장하면 확정 상태는
+/// 번호가 겹친 채다. 그 저장본으로 늦게 들어온 쪽도 모두가 모인 뒤에는 같은 상태여야 한다(core W2, 퍼즈 objects seed 13).
+#[test]
+fn a_save_while_a_memo_number_fix_is_pending_still_converges_for_a_late_joiner() {
+    let (mut w, mut peers) = group(2, doc);
+    act(&mut w, 0, &mut peers[0], |d| {
+        d.insert_memo_json_native(0, 0, 0, 2, r#"{"author":"가","text":"첫 메모"}"#).unwrap();
+    });
+    act(&mut w, 1, &mut peers[1], |d| {
+        d.insert_memo_json_native(0, 1, 0, 2, r#"{"author":"나","text":"둘째 메모"}"#).unwrap();
+    });
+    // 둘 다 서버에 들어가고 1번만 모두 받는다: 1번은 번호 고침을 잡아 쥔다(아직 보내지 않음).
+    for c in 0..2 {
+        w.collect(c, &mut peers[c], false);
+    }
+    w.deliver(1, &mut peers[1], usize::MAX);
+    assert!(peers[1].s.sc.has_pending(), "번호 고침을 쥐었다");
+    let (bytes, meta, rev, warns) = peers[1].s.snapshot(&peers[1].core, false).unwrap();
+    eprintln!("저장 경고: {warns:?}");
+    let mut core = DocumentCore::from_bytes(&bytes).unwrap();
+    let key = warns
+        .iter()
+        .find_map(|w| w.split("o:").nth(1))
+        .map(|n| format!("o:{}", n.trim_end_matches(|c: char| !c.is_ascii_digit())))
+        .expect("겹친 메모 번호가 경고에 나온다");
+    let s = Session::start(&mut core, rev, Some(0), &wire(&meta), false).unwrap();
+    // 막 연 쪽은 그 열쇠에서 확정 상태와 잠깐 다르다(저장본 문서가 겹친 번호를 고쳐 담았다).
+    assert_ne!(s.st.reg.0.get(&key), peers[1].s.confirmed.reg.0.get(&key), "{key}");
+    peers.push(Peer { core, s });
+    w.seen.push(rev as usize);
+    // 쥔 번호 고침이 확정되면 모두 같은 번호로 모인다(sync가 상태·문서를 모두 견준다).
+    sync(&mut w, &mut peers, 2);
+    assert_eq!(peers[2].s.st.reg.0.get(&key), peers[0].s.st.reg.0.get(&key), "{key}");
+}
+
 /// 둘이 같은 메모를 지우고 둘 다 되돌린다: 메모는 한 번만 돌아온다. apart면 한쪽 되돌리기를 받은 뒤 되돌린다(내
 /// 되돌림이 이미 있는 개체를 다시 넣지 않는다). 아니면 동시에 되돌려 확정 상태에 한 개체가 두 자리에 생기고, 받은
 /// 쪽이 뒤 자리를 지워 맞춘다. 그동안 메모 글을 고친 것도 함께 모인다(혼합 퍼즈 seed 0·1·27).
