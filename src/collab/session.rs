@@ -483,10 +483,11 @@ impl Session {
         let mut meta = json!({ "ids": ids });
         if !hidden::attach(&mut meta, &carried, hidden::META_LIMIT) {
             warns.push(format!(
-                "저장본 meta가 {}바이트를 넘어 숨은 자료(op {}개, 그림 {}개)를 싣지 않았다",
+                "저장본 meta가 {}바이트를 넘어 숨은 자료(op {}개, 그림 {}개, 보이는 차이 {}개)를 싣지 않았다",
                 hidden::META_LIMIT,
                 carried.ops.len(),
-                carried.bins.len()
+                carried.bins.len(),
+                carried.show.len()
             ));
         }
         Ok((bytes, meta, self.sc.rev(), warns))
