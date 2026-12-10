@@ -1136,7 +1136,19 @@ fn refresh(core: &mut DocumentCore, si: usize, changed: Changed) {
         core.dpi,
         hwp3,
     );
-    core.rebuild_section(si);
+    // 편집 명령과 같게 바뀐 문단만 다시 조판한다(구역 전체 조판·쪽 나누기는 키 하나에 너무 크다). 쪽 나누기는
+    // `apply_remote` 끝에서 한 번 한다.
+    core.flush_cell_format_vpos();
+    let common = changed.removed.min(changed.inserted);
+    for pi in changed.start..changed.start + common {
+        core.recompose_paragraph(si, pi);
+    }
+    for pi in changed.start + common..changed.start + changed.inserted {
+        core.insert_composed_paragraph(si, pi);
+    }
+    for _ in changed.inserted..changed.removed {
+        core.remove_composed_paragraph(si, changed.start + changed.inserted);
+    }
 }
 
 #[cfg(test)]

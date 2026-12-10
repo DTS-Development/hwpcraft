@@ -6,7 +6,7 @@
 //!
 //! 끝나면 이 문단들을 다시 투영한 결과가 `after`와 정확히 같아야 한다(다르면 다음 차분이 헛 op를 만든다).
 
-use craft_collab_ot::text::{Attrs, Delta};
+use craft_collab_ot::text::{Attrs, Delta, Insert, Op};
 use std::collections::HashMap;
 
 use super::story::{
@@ -49,9 +49,10 @@ struct OldPara {
 fn old_paras(
     paras: &[Paragraph],
     fmt: &dyn Formats,
-    before: &Delta,
+    before: &[Op],
+    at: usize,
 ) -> Result<Vec<OldPara>, StoryError> {
-    let ids = obj_ids(before);
+    let ids: Vec<u64> = obj_ids(&Delta::from_ops(before.to_vec()));
     let mut next = ids.iter().copied();
     let mut missing = false;
     let mut out = Vec::with_capacity(paras.len());
@@ -66,20 +67,40 @@ fn old_paras(
         });
         out.push(OldPara { atoms, cis });
     }
-    // 문서가 옛 상태와 같아야 개체 id를 위치로 붙일 수 있다(누름틀 범위 속성은 빼고 — `without_range_attrs`).
+    // 고칠 문단은 옛 상태와 같아야 개체 id를 위치로 붙일 수 있다(누름틀 범위 속성은 빼고 — `without_range_attrs`).
     let mut again = Delta::new();
     for p in &out {
         atoms_to_delta(&p.atoms, &mut again);
     }
-    if missing || next.next().is_some() || without_range_attrs(&again) != without_range_attrs(before) {
+    let want = without_range_attrs(&Delta::from_ops(before.to_vec()));
+    if missing || next.next().is_some() || without_range_attrs(&again) != want {
         #[cfg(test)]
         return Err(StoryError::Bad(format!(
-            "문서가 동시 편집 상태와 어긋난다\n문서 {again:?}\n상태 {before:?}"
+            "문서가 동시 편집 상태와 어긋난다(문단 {at}부터)\n문서 {again:?}\n상태 {want:?}"
         )));
         #[cfg(not(test))]
-        return Err(StoryError::Bad("문서가 동시 편집 상태와 어긋난다".into()));
+        return Err(StoryError::Bad(format!("문서가 동시 편집 상태와 어긋난다(문단 {at}부터)")));
     }
     Ok(out)
+}
+
+/// 스토리 Delta를 문단마다의 op 구간으로 나눈다(문단 끝 embed `{"p":..}`까지). 끝 embed 없이 남은 op도 한
+/// 문단이다([`delta_to_paras`]와 같다).
+fn para_spans(ops: &[Op]) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    for (i, op) in ops.iter().enumerate() {
+        if let Op::Insert { ins: Insert::Embed(v), .. } = op {
+            if v.get("p").is_some() {
+                out.push(from..i + 1);
+                from = i + 1;
+            }
+        }
+    }
+    if from < ops.len() {
+        out.push(from..ops.len());
+    }
+    out
 }
 
 /// `paras`(지금 `before`와 같은 문서)를 `after`에 맞춘다. 새로 나타난 개체는 같은 스토리에서 옮겨 온
@@ -91,18 +112,28 @@ pub fn reconcile(
     fmt: &dyn Formats,
     make_obj: &mut dyn FnMut(u64) -> Option<(Control, Option<Vec<u8>>)>,
 ) -> Result<Changed, StoryError> {
-    let old = old_paras(paras, fmt, before)?;
-    let mut new = delta_to_paras(after)?;
-    if new.is_empty() {
-        new.push(vec![Atom::End(Attrs::new())]);
+    // 키 하나에 문서 전체를 원자로 풀지 않게, 앞뒤 같은 문단은 상태 Delta의 문단 op로 비교해 걷고 가운데만
+    // 원자로 푼다. 문서 문단은 `before`와 같다고 본다(가운데는 아래 `old_paras`가 검사한다).
+    let (bo, ao) = (before.ops(), after.ops());
+    let bs = para_spans(bo);
+    let mut as_ = para_spans(ao);
+    if as_.is_empty() {
+        as_.push(0..0);
     }
-    let (no, nn) = (old.len(), new.len());
+    let (no, nn) = (bs.len(), as_.len());
+    if paras.len() != no {
+        return Err(StoryError::Bad(format!(
+            "문서 문단 수({})가 동시 편집 상태({no})와 다르다",
+            paras.len()
+        )));
+    }
+    let same = |i: usize, j: usize| bo[bs[i].clone()] == ao[as_[j].clone()];
     let mut k = 0;
-    while k < no.min(nn) && old[k].atoms == new[k] {
+    while k < no.min(nn) && same(k, k) {
         k += 1;
     }
     let mut s = 0;
-    while s < no.min(nn) - k && old[no - 1 - s].atoms == new[nn - 1 - s] {
+    while s < no.min(nn) - k && same(no - 1 - s, nn - 1 - s) {
         s += 1;
     }
     // 첫 문단(구역 정의가 있다)은 지우지도 뒤로 밀지도 않는다: 맨 앞이 바뀌면 첫 문단을 가운데에 두어
@@ -112,18 +143,31 @@ pub fn reconcile(
     }
     let (mo, mn) = (no - k - s, nn - k - s);
     let m = mo.min(mn);
+    // 가운데만 원자로: `old[i]`·`new[i]`는 문단 `k + i`.
+    let ops_of = |sp: &[std::ops::Range<usize>], ops: &[Op], from: usize, n: usize| -> Vec<Op> {
+        if n == 0 {
+            return Vec::new();
+        }
+        ops[sp[from].start..sp[from + n - 1].end].to_vec()
+    };
+    let old = old_paras(&paras[k..k + mo], fmt, &ops_of(&bs, bo, k, mo), k)?;
+    let mut new = Vec::with_capacity(mn);
+    for j in k..k + mn {
+        let mut p = delta_to_paras(&Delta::from_ops(ao[as_[j].clone()].to_vec()))?;
+        new.push(if p.is_empty() { vec![Atom::End(Attrs::new())] } else { p.remove(0) });
+    }
 
     // 1단계: 지우기(옮겨 갈 개체는 pool로).
     let mut pool: Pool = HashMap::new();
     let mut spans = Vec::with_capacity(m);
     for i in 0..m {
         let pi = k + i;
-        let span = middle(&old[pi].atoms, &new[pi]);
-        delete_middle(&mut paras[pi], &old[pi], span, &mut pool);
+        let span = middle(&old[i].atoms, &new[i]);
+        delete_middle(&mut paras[pi], &old[i], span, &mut pool);
         spans.push(span);
     }
     for (j, p) in paras.drain(k + m..k + mo).enumerate() {
-        let o = &old[k + m + j];
+        let o = &old[m + j];
         let mut p = p;
         // 뒤에서부터 빼야 색인이 그대로다.
         for (ai, ci) in obj_positions(o).into_iter().rev() {
@@ -136,7 +180,7 @@ pub fn reconcile(
     // 2단계: 넣기.
     for (i, &(pp, _, nb)) in spans.iter().enumerate() {
         let pi = k + i;
-        let atoms = &new[pi];
+        let atoms = &new[i];
         insert_atoms(&mut paras[pi], atoms, pp, nb, &mut pool, make_obj)?;
     }
     for j in m..mn {
@@ -149,15 +193,15 @@ pub fn reconcile(
             .as_ref()
             .map(Paragraph::new_empty_like)
             .unwrap_or_else(Paragraph::new_empty);
-        let atoms = &new[pi];
+        let atoms = &new[j];
         insert_atoms(&mut p, atoms, 0, atoms.len() - 1, &mut pool, make_obj)?;
         paras.insert(pi, p);
     }
     for i in 0..mn {
         let p = &mut paras[k + i];
-        apply_attrs(p, &new[k + i], fmt);
+        apply_attrs(p, &new[i], fmt);
         let sec = p.controls.len() - story_controls(p).len();
-        apply_field_ranges(p, &new[k + i], sec);
+        apply_field_ranges(p, &new[i], sec);
     }
     Ok(Changed {
         start: k,

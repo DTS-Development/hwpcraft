@@ -1649,6 +1649,51 @@ fn a_format_only_in_a_deleted_row_travels_with_the_snapshot() {
     assert_eq!(table_of(&peers[2].core).2, 2);
 }
 
+/// 받은 변경은 바뀐 문단만 다시 조판한다: 문단을 나누고·합치고·여러 개 지운 뒤에도 받은 쪽 화면이 구역 전체를
+/// 다시 조판한 것과 쪽마다 같아야 한다(조판 결과가 옛 문단에 머물면 쪽 수·그림이 달라진다).
+#[test]
+fn a_received_edit_lays_out_like_a_full_rebuild() {
+    let mut core = DocumentCore::new_empty();
+    core.create_blank_document_native().unwrap();
+    let line = "받은 변경의 조판이 구역 전체 조판과 같은지 보는 긴 문단입니다. ".repeat(4);
+    for i in 0..60 {
+        core.insert_text_native(0, i, 0, &line).unwrap();
+        core.split_paragraph_native(0, i, line.chars().count(), None).unwrap();
+    }
+    let bytes = core.export_hwp_native().unwrap();
+    let mut a = peer(DocumentCore::from_bytes(&bytes).unwrap(), 0, &Value::Null, false);
+    let mut b = peer(DocumentCore::from_bytes(&bytes).unwrap(), 0, &Value::Null, false);
+    lease(&mut a, 10_000);
+    lease(&mut b, 20_000);
+    let mut hub = Hub::new(2);
+    let screens = |c: &DocumentCore| -> Vec<String> {
+        (0..c.page_count()).map(|n| c.render_page_svg_native(n).unwrap()).collect()
+    };
+    let edits: Vec<Box<dyn Fn(&mut DocumentCore)>> = vec![
+        Box::new(|c| drop(c.insert_text_native(0, 5, 3, &"넣은 글 ".repeat(30)).unwrap())),
+        Box::new(|c| drop(c.split_paragraph_native(0, 10, 7, None).unwrap())),
+        Box::new(|c| drop(c.merge_paragraph_native(0, 20).unwrap())),
+        Box::new(|c| drop(c.delete_range_native(0, 30, 4, 34, 2, None).unwrap())),
+        Box::new(|c| drop(c.delete_text_native(0, 0, 0, 3).unwrap())),
+    ];
+    for (n, edit) in edits.iter().enumerate() {
+        edit(&mut a.core);
+        assert_eq!(a.s.edited(&mut a.core, false, 0.0), Edited::Sent, "편집 {n}");
+        hub.collect(0, &mut a);
+        hub.deliver(1, &mut b);
+        hub.deliver(0, &mut a);
+        assert!(!b.s.resyncing(), "편집 {n}");
+        assert_eq!(b.core.document.sections[0].paragraphs.len(), b.core.composed[0].len(), "편집 {n}");
+        let got = screens(&b.core);
+        b.core.rebuild_section(0);
+        let full = screens(&b.core);
+        assert_eq!(got.len(), full.len(), "편집 {n}: 쪽 수");
+        for (i, (x, y)) in got.iter().zip(&full).enumerate() {
+            assert!(x == y, "편집 {n}: {i}쪽 화면이 다르다");
+        }
+    }
+}
+
 /// 큰 문서에서 키 하나(잡기·보내기)와 받은 변경 하나(반영·맞춤)에 드는 시간. 숫자는 메모(sim-impl-hwp.md)에 적는다.
 /// `cargo test --release -p rhwp --lib big_document_timing -- --ignored --nocapture`
 #[test]
