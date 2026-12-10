@@ -1439,8 +1439,23 @@ fn a_tampered_hidden_meta_is_refused_whole() {
         h["n"] = json!(1 + h["bins"].as_array().map_or(0, Vec::len));
         h
     };
+    // 숨은 표를 상한(칸 수)보다 크게 짓는 op: show로 본문에 꺼내면 여는 쪽이 메모리를 다 쓴다(sec W1).
+    let huge_table = {
+        let line = |k: &str, n: u64, from: u64| -> Vec<HwpOp> {
+            (0..n)
+                .map(|i| HwpOp::Seq(KeyedSeq { key: format!("{k}:900001"), op: SeqOp::Ins { i: i as usize, id: from + i, v: json!({}) } }))
+                .collect()
+        };
+        let mut ops = line("rows", 1100, 900_002);
+        ops.extend(line("cols", 1000, 910_002));
+        let mut h = h.clone();
+        h["n"] = json!(ops.len() + h["bins"].as_array().map_or(0, Vec::len));
+        h["ops"] = wire_out(&ops);
+        h
+    };
     let cases: Vec<(&str, Value, &str)> = vec![
         ("객체가 아님", json!("x"), "객체가 아니다"),
+        ("큰 숨은 표", huge_table, "너무 크다"),
         ("쓰는 서식 지우기", used_format, "쓰는 서식"),
         ("배열 hidden(옛 꼴)", h["ops"].clone(), "객체가 아니다"),
         ("n 없음", { let mut h = h.clone(); h.as_object_mut().unwrap().remove("n"); h }, "n이 없다"),

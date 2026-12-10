@@ -201,6 +201,8 @@ pub fn overlay(st: &mut HwpDoc, keys: &Keys, hidden: &Value) -> Result<Laid, Str
     }
     let touched: BTreeSet<&str> = ops.iter().map(op_key).collect();
     for k in touched.iter().filter(|k| k.starts_with("rows:") || k.starts_with("cols:")) {
+        // 받은 op와 같은 표 크기 상한: 숨은 표도 show·되돌리기로 문서에 나올 수 있다.
+        crate::collab::table::check_size(&next, k)?;
         let ids = next.seq_ids(k);
         if ids.iter().collect::<BTreeSet<_>>().len() != ids.len() {
             return Err(format!("hidden이 {k}에 같은 id를 두 번 넣는다"));

@@ -926,6 +926,8 @@ impl Project<'_> {
     pub fn rebuild(&mut self, t: &mut Table, tid: u64) -> Result<(), String> {
         let st = self.st;
         let keys = self.keys;
+        // 어느 길(받은 op·숨은 자료·되돌리기)로 온 상태든 상한을 넘는 표는 짓지 않는다(칸 번호 `u16`, 배치 격자 메모리).
+        check_size(st, &format!("rows:{tid}"))?;
         let lay = Layout::of(st, tid);
         let old = self
             .old_lay
