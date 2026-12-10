@@ -2159,6 +2159,30 @@ fn a_show_that_cannot_reach_the_document_stops_the_start() {
     assert!(e.contains("보이는 차이를 반영하지 못했다"), "{e}");
 }
 
+/// 상태에는 들어가지만 문서가 다르게 담는 show: 반영한 뒤 다시 잡은 문서가 상태와 달라 시작하지 않는다(core W4).
+/// 메모를 하나 더 넣되 번호가 이미 있는 메모와 같다: 문서는 받은 뒤 겹친 메모 번호를 다시 매긴다.
+#[test]
+fn a_show_the_document_holds_differently_stops_the_start() {
+    let mut core = crate::collab::object::tests::object_doc();
+    let bytes = core.export_hwp_native().unwrap();
+    let base = Session::start(&mut core, 0, Some(0), &Value::Null, false).unwrap().st;
+    let body = first_body(&base);
+    let memo = obj_kinds(&base.story(&body))
+        .into_iter()
+        .find(|(id, k)| k == "field" && base.text.0.contains_key(&crate::collab::object::inner_key(*id, "memo")))
+        .expect("메모")
+        .0;
+    let new = max_id(&base) + 1;
+    let show = [
+        HwpOp::Reg(RegOp { key: format!("o:{new}"), value: base.reg.0.get(&format!("o:{memo}")).cloned() }),
+        text_op(&body, Delta::new().insert_embed(json!({ "k": "field", "o": new }), None)),
+    ];
+    let h = with_show(&json!({ "v": 2, "n": 0, "ops": [], "bins": [] }), &show);
+    let mut late = DocumentCore::from_bytes(&bytes).unwrap();
+    let e = Session::start(&mut late, 0, Some(0), &json!({ "hidden": h }), false).err().expect("시작하지 않는다");
+    assert!(e.contains("반영한 문서가 상태와 다르다"), "{e}");
+}
+
 /// show를 모르는(형식 번호 전) 참가자는 개수가 맞지 않아 hidden 전체를 버린다: `n`은 show까지 센다.
 #[test]
 fn a_reader_without_show_drops_hidden_that_has_it() {
