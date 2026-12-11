@@ -2258,6 +2258,142 @@ fn a_key_looks_only_at_new_format_entries() {
     assert!(b.core.document.doc_info.char_shapes.iter().any(|c| c.base_size == 2345));
 }
 
+/// 문단이 많은 문서: 문단마다 글이 다르다.
+fn long_doc() -> DocumentCore {
+    let mut core = DocumentCore::new_empty();
+    core.create_blank_document_native().unwrap();
+    core.insert_text_native(0, 0, 0, "긴 문서의 문단").unwrap();
+    core.split_paragraph_native(0, 0, 8, None).unwrap();
+    // 둘째 문단(구역 정의가 없는 문단)을 본으로 글만 바꿔 늘린다.
+    let plain = core.document.sections[0].paragraphs[1].clone();
+    assert!(plain.controls.is_empty());
+    for i in 2..300 {
+        let mut p = plain.clone();
+        p.text = format!("문단 {i}");
+        p.char_offsets = (0..p.text.chars().count() as u32).collect();
+        p.char_count = p.text.chars().count() as u32 + 1;
+        p.line_segs.clear();
+        core.document.sections[0].paragraphs.push(p);
+    }
+    DocumentCore::from_bytes(&core.export_hwp_native().unwrap()).unwrap()
+}
+
+/// 키·받기마다 하는 잡기는 바뀐 문단만 다시 투영한다(2단계, 결정 21). 문단을 넣고 지우고 나누고 합쳐도 같다.
+#[test]
+fn a_key_projects_only_the_changed_paragraphs() {
+    use crate::collab::story::PROJECTED;
+    let bytes = long_doc().export_hwp_native().unwrap();
+    let mut a = peer(DocumentCore::from_bytes(&bytes).unwrap(), 0, &Value::Null, false);
+    let mut b = peer(DocumentCore::from_bytes(&bytes).unwrap(), 0, &Value::Null, false);
+    let n = a.core.document.sections[0].paragraphs.len();
+    assert!(n >= 300);
+    let mut hub = Hub::new(2);
+    let counted = |f: &mut dyn FnMut()| {
+        let before = PROJECTED.with(|c| c.get());
+        f();
+        PROJECTED.with(|c| c.get()) - before
+    };
+    let keyed = |p: &mut Peer, f: &dyn Fn(&mut DocumentCore)| {
+        f(&mut p.core);
+        let before = PROJECTED.with(|c| c.get());
+        assert_eq!(p.s.edited(&mut p.core, false, 0.0), Edited::Sent);
+        PROJECTED.with(|c| c.get()) - before
+    };
+    // 처음 잡기는 기억해 둔 것이 없을 수 있다.
+    keyed(&mut a, &|c| drop(c.insert_text_native(0, 0, 0, "가").unwrap()));
+    hub.settle(&mut [&mut a, &mut b]);
+    let edits: [(&str, &dyn Fn(&mut DocumentCore)); 5] = [
+        ("글자", &|c| drop(c.insert_text_native(0, 150, 1, "나").unwrap())),
+        ("나누기", &|c| drop(c.split_paragraph_native(0, 100, 2, None).unwrap())),
+        ("합치기", &|c| drop(c.merge_paragraph_native(0, 101).unwrap())),
+        ("여러 문단 지우기", &|c| drop(c.delete_range_native(0, 10, 1, 13, 1, None).unwrap())),
+        ("문단 모양", &|c| drop(c.apply_para_format_native(0, 200, r#"{"alignment":"center"}"#).unwrap())),
+    ];
+    for (what, f) in edits {
+        let k = keyed(&mut a, f);
+        assert!(k <= 4, "{what}: 키 하나에 문단 {k}개를 투영했다(전체 {n})");
+        hub.collect(0, &mut a);
+        let r = counted(&mut || hub.deliver(1, &mut b));
+        assert!(r <= 8, "{what}: 받기 하나에 문단 {r}개를 투영했다(전체 {n})");
+        hub.settle(&mut [&mut a, &mut b]);
+        assert_eq!(texts(&a.core), texts(&b.core), "{what}");
+    }
+}
+
+/// 서식표가 제자리에서 바뀌면(같은 번호의 글자 모양 값, 스타일 이름) 기억한 문단 투영을 쓰지 않는다: 그 번호를 쓰는
+/// 문단의 서식 열쇠가 바뀐다.
+#[test]
+fn an_in_place_format_change_is_not_hidden_by_the_memo() {
+    let bytes = long_doc().export_hwp_native().unwrap();
+    let mut a = peer(DocumentCore::from_bytes(&bytes).unwrap(), 0, &Value::Null, false);
+    let mut b = peer(DocumentCore::from_bytes(&bytes).unwrap(), 0, &Value::Null, false);
+    let mut hub = Hub::new(2);
+    a.core.insert_text_native(0, 0, 0, "가").unwrap();
+    assert_eq!(a.s.edited(&mut a.core, false, 0.0), Edited::Sent);
+    hub.settle(&mut [&mut a, &mut b]);
+    let cs = a.core.document.sections[0].paragraphs[7].char_shape_id_at(0).unwrap_or(0) as usize;
+    let changes: [(&str, &dyn Fn(&mut DocumentCore)); 2] = [
+        ("글자 모양 값", &|c| {
+            c.document.doc_info.char_shapes[cs].base_size = 2345;
+            c.document.doc_info.char_shapes[cs].raw_data = None;
+            c.rebuild_resolved_styles();
+        }),
+        ("스타일 이름", &|c| {
+            let id = c.document.sections[0].paragraphs[7].style_id as usize;
+            c.document.doc_info.styles[id].local_name = "고친 이름".into();
+            c.document.doc_info.styles[id].raw_data = None;
+        }),
+    ];
+    for (what, f) in changes {
+        f(&mut a.core);
+        assert_eq!(a.s.edited(&mut a.core, false, 0.0), Edited::Sent, "{what}");
+        let full = capture(&mut a.s.st.clone(), &mut a.core, &mut Counter(SCRATCH_IDS)).unwrap();
+        assert!(full.is_empty(), "{what}: 상태가 처음부터 잡은 것과 다르다 {full:?}");
+        hub.settle(&mut [&mut a, &mut b]);
+    }
+    assert!(b.core.document.doc_info.char_shapes.iter().any(|c| c.base_size == 2345));
+    assert!(b.core.document.doc_info.styles.iter().any(|s| s.local_name == "고친 이름"));
+}
+
+/// 바뀐 문단만 투영해도 결과는 처음부터 투영한 것과 같다: 무작위 편집(문단 넣기·지우기·합치기·나누기, 칸 글,
+/// 메모·그림), 되돌리기, 받기 뒤마다 상태가 문서를 처음부터 잡은 것과 같다.
+#[test]
+fn an_incremental_capture_matches_a_full_projection() {
+    // 개체 문서: 기억한 빈 문단에 개체가 들어와도 다시 투영한다.
+    let cases: [(fn() -> DocumentCore, fn(&mut DocumentCore, &mut Rng)); 3] = [
+        (crate::collab::engine::tests::base, crate::collab::engine::tests::random_edit),
+        (mixed_doc, mixed_edit),
+        (crate::collab::object::tests::object_doc, crate::collab::object::tests::object_edit),
+    ];
+    for (base, edit) in cases {
+        for seed in 0..10 {
+            let mut rng = Rng::new(seed ^ 0xd1d1_d1d1);
+            let (mut w, mut peers) = group(3, base);
+            for step in 0..80 {
+                let c = rng.below(3);
+                let p = &mut peers[c];
+                match rng.below(8) {
+                    0..=3 => {
+                        edit(&mut p.core, &mut rng);
+                        p.s.edited(&mut p.core, rng.chance(1, 4), 0.0);
+                    }
+                    4 => {
+                        p.s.undo(&mut p.core, rng.chance(1, 3));
+                    }
+                    5 => w.collect(c, p, false),
+                    _ => w.deliver(c, p, 1 + rng.below(3)),
+                }
+                healthy(p, seed, &format!("step {step}"));
+                if !p.s.waiting() {
+                    let full = capture(&mut p.s.st.clone(), &mut p.core, &mut Counter(SCRATCH_IDS)).unwrap();
+                    assert!(full.is_empty(), "seed {seed} step {step}: {c}번 상태가 처음부터 잡은 것과 다르다 {full:?}");
+                }
+            }
+            sync(&mut w, &mut peers, 3);
+        }
+    }
+}
+
 /// 받은 칸 글은 편집기 칸 입력처럼 바깥 문단만 다시 조판한다(구역 전체가 아니다). 그래도 화면은 구역 전체를
 /// 다시 짠 것과 같아야 한다. 행을 지우는 것처럼 표 구조가 바뀌면 전처럼 구역을 다시 조판하고, 표만 바뀐
 /// 받기도 쪽을 다시 나눈다.

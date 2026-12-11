@@ -11,6 +11,7 @@ pub mod engine;
 pub mod formats;
 pub mod hidden;
 pub mod history;
+mod memo;
 pub mod object;
 pub mod table;
 pub mod reconcile;

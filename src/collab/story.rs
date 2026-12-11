@@ -483,12 +483,20 @@ pub fn atoms_to_delta(atoms: &[Atom], d: &mut Delta) {
     flush(d, &mut run, run_attrs);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// [`paras_to_delta`]가 투영한 문단 수(시험용).
+    pub(crate) static PROJECTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// 문단 목록을 Delta로.
 pub fn paras_to_delta(
     paras: &[Paragraph],
     fmt: &dyn Formats,
     obj_id: &mut dyn FnMut(usize, usize, &Control) -> u64,
 ) -> Delta {
+    #[cfg(test)]
+    PROJECTED.with(|c| c.set(c.get() + paras.len()));
     let mut d = Delta::new();
     for (pi, p) in paras.iter().enumerate() {
         if p.field_ranges.is_empty() {

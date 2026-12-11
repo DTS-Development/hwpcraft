@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 
 use super::hidden::op_key;
+use super::memo::BodyMemo;
 use super::formats::{ensure_key, intern, sync_styles, Keys, Tbl, STY_PREFIX};
 use super::object::{
     containers, ensure_bin, from_value, inner_key, inner_owner, keep_inner, obj_value, story_bins,
@@ -63,9 +64,9 @@ fn info_sets(
             Tbl::Para => info.para_shapes.len(),
         })
         .collect();
-    let shrank = seen.0.iter().zip(&counts).any(|(s, n)| s > n);
+    let shrank = seen.counts.iter().zip(&counts).any(|(s, n)| s > n);
     for (idx, (&t, &n)) in tables.iter().zip(&counts).enumerate() {
-        let from = if shrank { 0 } else { seen.0.get(idx).copied().unwrap_or(0) };
+        let from = if shrank { 0 } else { seen.counts.get(idx).copied().unwrap_or(0) };
         #[cfg(test)]
         INFO_KEYED.with(|c| c.set(c.get() + n.saturating_sub(from)));
         for i in from..n {
@@ -74,7 +75,7 @@ fn info_sets(
             }
         }
     }
-    Ok(InfoSeen(counts))
+    Ok(InfoSeen { counts, body: BodyMemo::default() })
 }
 
 #[cfg(test)]
@@ -83,10 +84,14 @@ thread_local! {
     pub(crate) static INFO_KEYED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// 잡기가 서식표마다 이미 살핀 항목 수([`info_sets`] 차례). 세션이 들고 다니며 키마다 새 항목만 본다(W2).
-/// 상태를 갈아 끼우거나 `k:`를 지운 뒤에는 기본값(처음부터)으로 되돌린다.
+/// 잡기가 지난번에 본 것: 서식표마다 이미 살핀 항목 수([`info_sets`] 차례, W2)와 본문 문단 투영 기억([`BodyMemo`],
+/// 결정 21). 세션이 들고 다니며 키마다 새 항목·바뀐 문단만 본다. 상태를 갈아 끼우거나 `k:`를 지운 뒤, 되돌리기
+/// 뒤에는 기본값(처음부터)으로 되돌린다.
 #[derive(Clone, Debug, Default)]
-pub struct InfoSeen(Vec<usize>);
+pub struct InfoSeen {
+    counts: Vec<usize>,
+    body: BodyMemo,
+}
 
 pub fn open_state(core: &mut DocumentCore, ids: &mut dyn IdGen) -> Result<HwpDoc, String> {
     core.settle_stored_cell_frame_widths();
@@ -309,17 +314,25 @@ pub(super) fn story_diff(
     ids: &mut dyn IdGen,
 ) -> Result<(Option<Delta>, Delta), String> {
     let now = paras_to_delta(paras, keys, &mut |_, _, _| 0);
-    let change = trimmed_change(&erase_ids(old), &now);
+    Ok(match diff_to(old, &now, ids)? {
+        Some((change, new)) => (Some(change), new),
+        None => (None, old.clone()),
+    })
+}
+
+/// 상태 스토리 `old`에서 투영 `now`(개체 id 0)로 가는 변경(새 개체에 id를 준 것)과 바뀐 뒤 스토리. 같으면 `None`.
+fn diff_to(old: &Delta, now: &Delta, ids: &mut dyn IdGen) -> Result<Option<(Delta, Delta)>, String> {
+    let change = trimmed_change(&erase_ids(old), now);
     if change
         .ops()
         .iter()
         .all(|op| matches!(op, Op::Retain { attrs: None, .. }))
     {
-        return Ok((None, old.clone()));
+        return Ok(None);
     }
     let change = assign_ids(&change, ids)?;
     let new = old.compose_checked(&change)?;
-    Ok((Some(change), new))
+    Ok(Some((change, new)))
 }
 
 /// 문서가 상태에서 달라진 만큼을 op로 뽑아 상태에 적용하고 돌려준다(바뀐 게 없으면 빈 목록).
@@ -349,14 +362,14 @@ pub fn capture_step(
     core: &mut DocumentCore,
     ids: &mut dyn IdGen,
 ) -> Result<(Vec<HwpOp>, Vec<HwpOp>), String> {
-    capture_inner(st, core, ids, &InfoSeen::default()).map(|(ops, inv, _)| (ops, inv))
+    capture_inner(st, core, ids, &mut InfoSeen::default()).map(|(ops, inv, _)| (ops, inv))
 }
 
 fn capture_inner(
     st: &mut HwpDoc,
     core: &mut DocumentCore,
     ids: &mut dyn IdGen,
-    seen: &InfoSeen,
+    seen: &mut InfoSeen,
 ) -> Result<(Vec<HwpOp>, Vec<HwpOp>, InfoSeen), String> {
     // 상태는 저장본과 같은 값을 싣는다: 저장할 때 키울 표 높이를 먼저 문서에 적는다.
     core.settle_stored_cell_frame_widths();
@@ -367,16 +380,23 @@ fn capture_inner(
         return Err("구역 수 변경은 아직 동시 편집에 싣지 못한다".into());
     }
     let keys = Keys::new(&core.document);
+    // 본문 투영 기억은 꺼내 쓴다: 잡기가 실패하면 기억 없이 남아 다음 잡기가 처음부터 투영한다.
+    let mut body = std::mem::take(&mut seen.body).checked(&keys);
     // 서식 열쇠·스타일 set은 그것을 쓰는 글 op보다 앞에 낸다(받는 쪽이 글을 맞출 때 값이 있어야 한다).
     let mut sets = Vec::new();
-    let next = info_sets(st, &core.document.doc_info, &keys, &mut sets, seen)?;
+    let mut next = info_sets(st, &core.document.doc_info, &keys, &mut sets, seen)?;
     style_sets(st, &keys, &mut sets)?;
     // 표 속(행·열 목록, 칸 글·속성)은 그 표를 넣는 글 op보다 앞에 낸다.
     let mut inner = Vec::new();
     let mut texts = Vec::new();
-    for (sec, sid) in core.document.sections.iter().zip(secs) {
+    for (si, (sec, sid)) in core.document.sections.iter().zip(secs).enumerate() {
         let key = body_key(sid);
-        let (change, story) = story_diff(&st.story(&key), &sec.paragraphs, &keys, ids)?;
+        let now = body.project(si, &sec.paragraphs, &keys);
+        let old = st.story(&key);
+        let (change, story) = match diff_to(&old, &now, ids)? {
+            Some((change, new)) => (Some(change), new),
+            None => (None, old),
+        };
         capture_tables(
             st,
             &sec.paragraphs,
@@ -405,6 +425,7 @@ fn capture_inner(
         inverse.splice(0..0, undoable(op.invert(st)));
         st.apply(op).map_err(|e| e.to_string())?;
     }
+    next.body = body;
     Ok((out, inverse, next))
 }
 
