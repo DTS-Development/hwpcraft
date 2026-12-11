@@ -40,11 +40,20 @@ pub fn body_key(sec_id: u64) -> String {
 /// 서식표 항목 중 상태에 없는 것의 `k:` set을 `out`에 쌓는다(쓰이지 않는 것까지). 열 때와 잡을 때 모두 부른다:
 /// 잡을 때 빠뜨리면 저장본 서식표에만 있는 항목이 늦게 온 사람의 상태에만 생기고, 그 사람이 그 서식을 쓸 때
 /// `k:`를 보내지 않아 남이 resync한다.
-fn info_sets(st: &HwpDoc, info: &crate::model::document::DocInfo, keys: &Keys, out: &mut Vec<(String, Value)>) -> Result<(), String> {
+/// `seen`(지난번 끝까지 살핀 항목 수) 뒤의 항목만 보고, 이번에 살핀 수를 돌려준다. 서식표 항목은 지우지 않고
+/// 상태의 `k:`도 지우지 않으니(`kept_key`) 앞 항목은 다시 볼 필요가 없다. 어느 표가 줄었으면 처음부터 본다.
+fn info_sets(
+    st: &HwpDoc,
+    info: &crate::model::document::DocInfo,
+    keys: &Keys,
+    out: &mut Vec<(String, Value)>,
+    seen: &InfoSeen,
+) -> Result<InfoSeen, String> {
     let mut tables = vec![Tbl::Border, Tbl::Tab, Tbl::Char, Tbl::Numbering, Tbl::Bullet, Tbl::Para];
     tables.extend((0..info.font_faces.len()).map(Tbl::Font));
-    for t in tables {
-        let n = match t {
+    let counts: Vec<usize> = tables
+        .iter()
+        .map(|t| match *t {
             Tbl::Font(s) => info.font_faces[s].len(),
             Tbl::Border => info.border_fills.len(),
             Tbl::Tab => info.tab_defs.len(),
@@ -52,15 +61,32 @@ fn info_sets(st: &HwpDoc, info: &crate::model::document::DocInfo, keys: &Keys, o
             Tbl::Numbering => info.numberings.len(),
             Tbl::Bullet => info.bullets.len(),
             Tbl::Para => info.para_shapes.len(),
-        };
-        for i in 0..n {
+        })
+        .collect();
+    let shrank = seen.0.iter().zip(&counts).any(|(s, n)| s > n);
+    for (idx, (&t, &n)) in tables.iter().zip(&counts).enumerate() {
+        let from = if shrank { 0 } else { seen.0.get(idx).copied().unwrap_or(0) };
+        #[cfg(test)]
+        INFO_KEYED.with(|c| c.set(c.get() + n.saturating_sub(from)));
+        for i in from..n {
             if let Some(k) = keys.key(t, i) {
                 ensure_key(&st.reg, keys, &k, out)?;
             }
         }
     }
-    Ok(())
+    Ok(InfoSeen(counts))
 }
+
+#[cfg(test)]
+thread_local! {
+    /// 잡기가 열쇠를 만든 서식표 항목 수(시험용).
+    pub(crate) static INFO_KEYED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// 잡기가 서식표마다 이미 살핀 항목 수([`info_sets`] 차례). 세션이 들고 다니며 키마다 새 항목만 본다(W2).
+/// 상태를 갈아 끼우거나 `k:`를 지운 뒤에는 기본값(처음부터)으로 되돌린다.
+#[derive(Clone, Debug, Default)]
+pub struct InfoSeen(Vec<usize>);
 
 pub fn open_state(core: &mut DocumentCore, ids: &mut dyn IdGen) -> Result<HwpDoc, String> {
     core.settle_stored_cell_frame_widths();
@@ -96,7 +122,7 @@ pub fn open_state(core: &mut DocumentCore, ids: &mut dyn IdGen) -> Result<HwpDoc
     // 서식표 항목은 쓰이지 않는 것까지 모두 싣는다: 나중에 들어온 사람도 같은 파일에서 같은 열쇠를
     // 얻고, 옛 모양을 되살리는 op(되돌리기)도 받는 쪽에서 풀 수 있다.
     let mut sets = Vec::new();
-    info_sets(&st, &core.document.doc_info, &keys, &mut sets)?;
+    info_sets(&st, &core.document.doc_info, &keys, &mut sets, &InfoSeen::default())?;
     style_sets(&st, &keys, &mut sets)?;
     for (sec, sid) in core.document.sections.iter().zip(st.seq_ids(SECS)) {
         section_sets(&st, sec, sid, &keys, &mut sets)?;
@@ -305,12 +331,33 @@ pub fn capture(
     capture_step(st, core, ids).map(|(ops, _)| ops)
 }
 
+/// [`capture_step`]과 같고, 서식표는 `seen` 뒤 항목만 본다. 잡기가 성공하면 `seen`을 옮긴다.
+pub fn capture_step_from(
+    st: &mut HwpDoc,
+    core: &mut DocumentCore,
+    ids: &mut dyn IdGen,
+    seen: &mut InfoSeen,
+) -> Result<(Vec<HwpOp>, Vec<HwpOp>), String> {
+    let (ops, inv, next) = capture_inner(st, core, ids, seen)?;
+    *seen = next;
+    Ok((ops, inv))
+}
+
 /// [`capture`]와 같고, 뽑은 편집을 되돌리는 op 열(편집 직후 상태에 적용한다)도 함께 돌려준다.
 pub fn capture_step(
     st: &mut HwpDoc,
     core: &mut DocumentCore,
     ids: &mut dyn IdGen,
 ) -> Result<(Vec<HwpOp>, Vec<HwpOp>), String> {
+    capture_inner(st, core, ids, &InfoSeen::default()).map(|(ops, inv, _)| (ops, inv))
+}
+
+fn capture_inner(
+    st: &mut HwpDoc,
+    core: &mut DocumentCore,
+    ids: &mut dyn IdGen,
+    seen: &InfoSeen,
+) -> Result<(Vec<HwpOp>, Vec<HwpOp>, InfoSeen), String> {
     // 상태는 저장본과 같은 값을 싣는다: 저장할 때 키울 표 높이를 먼저 문서에 적는다.
     core.settle_stored_cell_frame_widths();
     core.settle_grown_table_heights();
@@ -322,7 +369,7 @@ pub fn capture_step(
     let keys = Keys::new(&core.document);
     // 서식 열쇠·스타일 set은 그것을 쓰는 글 op보다 앞에 낸다(받는 쪽이 글을 맞출 때 값이 있어야 한다).
     let mut sets = Vec::new();
-    info_sets(st, &core.document.doc_info, &keys, &mut sets)?;
+    let next = info_sets(st, &core.document.doc_info, &keys, &mut sets, seen)?;
     style_sets(st, &keys, &mut sets)?;
     // 표 속(행·열 목록, 칸 글·속성)은 그 표를 넣는 글 op보다 앞에 낸다.
     let mut inner = Vec::new();
@@ -358,7 +405,7 @@ pub fn capture_step(
         inverse.splice(0..0, undoable(op.invert(st)));
         st.apply(op).map_err(|e| e.to_string())?;
     }
-    Ok((out, inverse))
+    Ok((out, inverse, next))
 }
 
 /// 한 번 들어오면 남겨 두는 값: 서식 내용(`k:`)·그림 자료(`bin:`)는 내용이 곧 이름이라 되돌려 지우면 그 사이 같은

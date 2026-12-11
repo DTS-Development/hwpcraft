@@ -19,7 +19,9 @@ use craft_collab_ot::text::{Delta, Insert, Op as DOp};
 use serde_json::{json, Value};
 
 use super::cursor::{shift, Pos};
-use super::engine::{apply_local, apply_remote, body_key, capture, capture_step, kept_key, open_state, SECS};
+use super::engine::{
+    apply_local, apply_remote, body_key, capture, capture_step, capture_step_from, kept_key, open_state, InfoSeen, SECS,
+};
 use super::formats::Keys;
 use super::hidden;
 use super::history::History;
@@ -128,6 +130,8 @@ pub struct Session {
     /// 보기 전용이 받은 변경 뒤 맞춤을 상태에만 반영했다(보내지 않았다). 편집하는 쪽이 같은 맞춤을 보내오므로
     /// 다음 변경을 받기 전에 확정 상태로 되돌리고 받은 뒤 다시 잡는다(맞춤이 두 번 들어가지 않게).
     view_fix: bool,
+    /// 잡기가 이미 살핀 서식표 항목 수(키마다 새 항목만 본다). 상태를 갈거나 `k:`를 지우면 처음부터.
+    info_seen: InfoSeen,
     /// 호스트로 보낼 메시지.
     outbox: Vec<Value>,
     /// 사용자에게 보일 안내.
@@ -176,6 +180,7 @@ impl Session {
             pool: IdPool::default(),
             read_only,
             view_fix: false,
+            info_seen: InfoSeen::default(),
             outbox: Vec::new(),
             notices: Vec::new(),
             warns,
@@ -261,6 +266,7 @@ impl Session {
             pending.len()
         };
         self.st = st;
+        self.info_seen = InfoSeen::default();
         self.touched = true;
         // 새 저장본에서 시작한다: 보기 전용 맞춤은 아래 settle이 다시 정한다.
         self.view_fix = false;
@@ -307,7 +313,7 @@ impl Session {
         if self.read_only {
             return Edited::Nothing;
         }
-        let r = capture_step(&mut self.st, core, &mut self.pool);
+        let r = capture_step_from(&mut self.st, core, &mut self.pool, &mut self.info_seen);
         let out = match r {
             Ok((ops, _)) if ops.is_empty() => Edited::Nothing,
             Ok((ops, inv)) => {
@@ -317,6 +323,7 @@ impl Session {
                     match apply_local(&mut self.st, core, &inv) {
                         Ok(_) => {
                             forget_new(&mut self.st, &ops, &inv);
+                            self.info_seen = InfoSeen::default();
                             self.notices.push(format!(
                                 "편집이 너무 커서({}KiB) 함께 쓸 수 없어 되돌렸습니다.",
                                 n / 1024
@@ -364,6 +371,8 @@ impl Session {
         if self.read_only || self.waiting {
             return false;
         }
+        // 되돌리기 뒤 잡기는 서식표를 처음부터 본다(드문 일이라 값싸게 안전한 쪽).
+        self.info_seen = InfoSeen::default();
         let r = if redo {
             self.hist.redo(&mut self.st, core, &mut self.pool)
         } else {
@@ -611,7 +620,7 @@ impl Session {
 
     /// 반영 뒤 맞춤을 잡아 보낸다(보기 전용은 상태에만).
     fn settle(&mut self, core: &mut DocumentCore) -> Result<(), String> {
-        let fix = capture(&mut self.st, core, &mut self.pool).map_err(|e| {
+        let fix = capture_step_from(&mut self.st, core, &mut self.pool, &mut self.info_seen).map(|(ops, _)| ops).map_err(|e| {
             self.pool.starved = false;
             format!("반영 뒤 맞춤을 잡지 못했다: {e}")
         })?;
@@ -641,6 +650,7 @@ impl Session {
         let r = capture_step(&mut self.st, core, &mut scratch).and_then(|(ops, inv)| {
             apply_local(&mut self.st, core, &inv)?;
             forget_new(&mut self.st, &ops, &inv);
+            self.info_seen = InfoSeen::default();
             Ok(())
         });
         match r {

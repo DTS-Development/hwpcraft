@@ -2175,6 +2175,36 @@ fn a_received_edit_keeps_the_senders_line_positions() {
     }
 }
 
+/// 키마다 하는 잡기는 서식표에 새로 생긴 항목만 본다(W2). 새 글자 모양은 그래도 함께 간다.
+#[test]
+fn a_key_looks_only_at_new_format_entries() {
+    use crate::collab::engine::INFO_KEYED;
+    let mut core = DocumentCore::new_empty();
+    core.create_blank_document_native().unwrap();
+    core.insert_text_native(0, 0, 0, "서식표 항목을 세는 문단").unwrap();
+    let bytes = core.export_hwp_native().unwrap();
+    let mut a = peer(DocumentCore::from_bytes(&bytes).unwrap(), 0, &Value::Null, false);
+    let mut b = peer(DocumentCore::from_bytes(&bytes).unwrap(), 0, &Value::Null, false);
+    lease(&mut a, 10_000);
+    lease(&mut b, 20_000);
+    let mut hub = Hub::new(2);
+    let keyed = |p: &mut Peer, f: &dyn Fn(&mut DocumentCore)| {
+        f(&mut p.core);
+        let before = INFO_KEYED.with(|c| c.get());
+        assert_eq!(p.s.edited(&mut p.core, false, 0.0), Edited::Sent);
+        INFO_KEYED.with(|c| c.get()) - before
+    };
+    let total = a.core.document.doc_info.char_shapes.len() + a.core.document.doc_info.para_shapes.len();
+    assert!(total > 0);
+    keyed(&mut a, &|c| drop(c.insert_text_native(0, 0, 0, "가").unwrap()));
+    assert_eq!(keyed(&mut a, &|c| drop(c.insert_text_native(0, 0, 0, "나").unwrap())), 0, "새 항목이 없는 키");
+    let n = keyed(&mut a, &|c| drop(c.apply_char_format_native(0, 0, 0, 2, r#"{"fontSize":2345}"#).unwrap()));
+    assert!(n >= 1 && n < total, "새 글자 모양만: {n}");
+    hub.settle(&mut [&mut a, &mut b]);
+    assert_eq!(a.s.st.canon(), b.s.st.canon());
+    assert!(b.core.document.doc_info.char_shapes.iter().any(|c| c.base_size == 2345));
+}
+
 /// 받은 칸 글은 편집기 칸 입력처럼 바깥 문단만 다시 조판한다(구역 전체가 아니다). 그래도 화면은 구역 전체를
 /// 다시 짠 것과 같아야 한다. 행을 지우는 것처럼 표 구조가 바뀌면 전처럼 구역을 다시 조판하고, 표만 바뀐
 /// 받기도 쪽을 다시 나눈다.
