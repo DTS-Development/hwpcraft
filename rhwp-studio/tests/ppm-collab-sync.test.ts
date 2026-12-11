@@ -232,7 +232,7 @@ import { createHostBridge, type HostBridgeDeps } from '../src/ppm/host-bridge.ts
 const OLE = new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 1, 2]);
 const wait = () => new Promise((r) => setTimeout(r, 5));
 
-function bridgeSetup(active: boolean) {
+function bridgeSetup(active: boolean, session = active) {
   const posted: any[] = [];
   const calls: string[] = [];
   const collab = {
@@ -241,7 +241,7 @@ function bridgeSetup(active: boolean) {
     opened: (ok: boolean, f: { sync: boolean; cursors: boolean; readOnly: boolean }) => calls.push(`opened:${ok}:${f.sync}:${f.cursors}`),
     handle: (d: Record<string, unknown>) => calls.push(`handle:${d.type}`),
     snapshot: () => {
-      if (!active) throw new Error('not-sync');
+      if (!session) throw new Error('not-sync');
       return { bytes: new Uint8Array([7]), meta: { ids: [1] }, rev: 5 };
     },
   } as unknown as HostBridgeDeps['collab'];
@@ -375,4 +375,34 @@ test('시작 실패: Error는 message를, 두 번째 실패도 다시 알린다'
   s.c.opened(true, { sync: true, cursors: false, readOnly: false });
   assert.deepEqual(s.posted.map((m) => m.error), ['meta: 틀린 JSON', 'show-failed: again']);
   assert.equal(s.c.active(), false);
+});
+
+test('bridge: 보기 전용도 저장본 요청(snapshot)에는 답하고 사용자 저장은 read-only로 거절한다', async () => {
+  // 보기 전용 세션: active()는 false지만 세션은 있다.
+  const s = bridgeSetup(false, true);
+  s.bridge.handle({ type: 'hwpcraft:open', name: 'a.hwp', bytes: OLE, sync: true, readOnly: true });
+  await wait();
+  s.bridge.handle({ type: 'hwpcraft:request-bytes', id: 'r1', purpose: 'save', snapshot: true });
+  await wait();
+  assert.deepEqual(s.posted[0], { type: 'hwpcraft:collab-meta', meta: { ids: [1] } });
+  assert.equal(s.posted[1].type, 'hwpcraft:bytes');
+  assert.equal(s.posted[1].id, 'r1');
+  assert.deepEqual(s.posted[1].collab, { rev: 5, meta: { ids: [1] } });
+  assert.deepEqual([...new Uint8Array(s.posted[1].bytes)], [7]);
+  assert.ok(!s.calls.some((c) => c.startsWith('saved:')));
+  s.posted.length = 0;
+  s.bridge.handle({ type: 'hwpcraft:request-bytes', id: 'r2', purpose: 'save' });
+  s.bridge.handle({ type: 'hwpcraft:request-bytes', id: 'r3', purpose: 'save', local: true });
+  await wait();
+  assert.deepEqual(s.posted.map((m) => [m.type, m.reason]), [['hwpcraft:bytes-failed', 'read-only'], ['hwpcraft:bytes-failed', 'read-only']]);
+  assert.ok(!s.calls.some((c) => c.startsWith('saved:')));
+});
+
+test('bridge: 보기 전용인데 세션이 없으면 저장본 요청은 not-sync', async () => {
+  const s = bridgeSetup(false, false);
+  s.bridge.handle({ type: 'hwpcraft:open', name: 'a.hwp', bytes: OLE, readOnly: true });
+  await wait();
+  s.bridge.handle({ type: 'hwpcraft:request-bytes', id: 'r1', purpose: 'save', snapshot: true });
+  await wait();
+  assert.deepEqual(s.posted.map((m) => m.reason), ['not-sync']);
 });

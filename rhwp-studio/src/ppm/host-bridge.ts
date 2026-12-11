@@ -203,10 +203,11 @@ export function createHostBridge(deps: HostBridgeDeps) {
     } catch {
       return reject('not-ready');
     }
-    // 읽기 전용 문서는 저장 요청을 거절한다(네 앱 공통). 검사·미리보기는 그대로 답한다.
-    if (purpose === 'save' && view.readOnly) return reject('read-only');
+    // 읽기 전용 문서는 사용자 저장을 거절한다(네 앱 공통). 저장본 요청(snapshot)·검사·미리보기는 그대로 답한다.
+    if (purpose === 'save' && view.readOnly && !snapshotMark) return reject('read-only');
     // 동시 편집 중의 저장·저장본은 서버가 확정한 문서다(미확정 편집 제외). local·검사·미리보기는 화면 그대로.
-    const synced = purpose === 'save' && !localMark && deps.collab?.active() === true;
+    // 저장본 요청은 보기 전용(세션은 있지만 active 아님)도 세션에 묻는다. 세션이 없으면 세션이 not-sync로 거절한다.
+    const synced = purpose === 'save' && !localMark && (snapshotMark ? deps.collab !== undefined : deps.collab?.active() === true);
     if (purpose === 'save' && snapshotMark && !synced) return reject('not-sync');
     if (synced) {
       const confirmed = syncedBytes();

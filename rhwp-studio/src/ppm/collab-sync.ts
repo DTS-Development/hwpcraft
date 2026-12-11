@@ -90,7 +90,7 @@ const metaText = (v: unknown): string => (typeof v === 'object' && v !== null &&
 const samePos = (a: Pos | null, b: Pos | null) => a === b || (!!a && !!b && a.k === b.k && a.p === b.p);
 
 /** 받는 collab-* 메시지(접두 뒤 이름). 나머지(ack·role·locks 등)는 쓰지 않는다. */
-/** 보기 전용이 내보내지 않는 메시지. */
+/** 보기 전용이 세션 결과에서 내보내지 않는 메시지(저장본 요청의 collab-meta는 host-bridge가 바이트와 함께 따로 보낸다). */
 const WRITES = new Set([`${PREFIX}:collab-changed`, `${PREFIX}:collab-id-lease`, `${PREFIX}:collab-meta`]);
 
 const HANDLED = new Set(['collab-sync-state', 'collab-apply', 'collab-ids', 'collab-reject', 'collab-cursors']);
