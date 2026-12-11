@@ -4707,6 +4707,8 @@ impl DocumentCore {
 
     /// 구역을 재조판하고 dirty로 표시한다.
     pub(crate) fn recompose_section(&mut self, section_idx: usize) {
+        #[cfg(test)]
+        SECTION_COMPOSES.with(|n| n.set(n.get() + 1));
         self.invalidate_page_tree_cache();
         self.composed[section_idx] = compose_section_with_horizontal_shaping(
             &self.document.sections[section_idx],
@@ -10723,4 +10725,6 @@ mod tests {
 thread_local! {
     /// `paginate` 횟수(동시 편집 받기 시험용).
     pub(crate) static PAGINATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// `recompose_section` 횟수(동시 편집 잡기 시험용).
+    pub(crate) static SECTION_COMPOSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

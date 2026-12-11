@@ -175,7 +175,8 @@ pub(super) fn apply_grown_table_heights(document: &mut Document, heights: &[Opti
 }
 
 /// 표 높이를 키우고 바뀐 구역 번호를 돌려준다.
-fn apply_by_section(document: &mut Document, heights: &[Option<u32>]) -> Vec<usize> {
+/// 높이를 적고, 높이가 바뀐 표를 담은 본문 문단(구역, 문단)을 돌려준다.
+fn apply_by_section(document: &mut Document, heights: &[Option<u32>]) -> Vec<(usize, usize)> {
     fn walk(
         paragraphs: &mut [Paragraph],
         heights: &mut std::slice::Iter<'_, Option<u32>>,
@@ -199,10 +200,12 @@ fn apply_by_section(document: &mut Document, heights: &[Option<u32>]) -> Vec<usi
     let mut heights = heights.iter();
     let mut out = Vec::new();
     for (si, section) in document.sections.iter_mut().enumerate() {
-        let mut changed = false;
-        walk(&mut section.paragraphs, &mut heights, &mut changed);
-        if changed {
-            out.push(si);
+        for (pi, paragraph) in section.paragraphs.iter_mut().enumerate() {
+            let mut changed = false;
+            walk(std::slice::from_mut(paragraph), &mut heights, &mut changed);
+            if changed {
+                out.push((si, pi));
+            }
         }
     }
     out
@@ -253,9 +256,17 @@ impl DocumentCore {
         if heights.iter().all(Option::is_none) {
             return;
         }
-        for si in apply_by_section(&mut self.document, &heights) {
-            self.document.sections[si].raw_stream = None;
-            self.rebuild_section(si);
+        // 표 높이는 그 표를 담은 본문 문단의 조판만 바꾼다(편집기의 칸 입력처럼). 구역 전체를 다시 짜지 않는다.
+        let changed = apply_by_section(&mut self.document, &heights);
+        if changed.is_empty() {
+            return;
         }
+        self.rebuild_resolved_styles();
+        self.flush_cell_format_vpos();
+        for (si, pi) in changed {
+            self.document.sections[si].raw_stream = None;
+            self.recompose_paragraph(si, pi);
+        }
+        self.paginate();
     }
 }

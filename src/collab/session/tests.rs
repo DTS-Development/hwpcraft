@@ -2297,6 +2297,53 @@ fn a_received_cell_edit_recomposes_only_its_paragraph() {
     }
 }
 
+/// 칸 글이 늘어 표가 커지면, 잡기 전 높이 맞춤은 그 표의 바깥 문단만 다시 조판한다(구역 전체가 아니다, W1).
+/// 화면은 구역 전체를 다시 짠 것과 같고, 받는 쪽도 같은 높이를 받는다.
+#[test]
+fn a_grown_table_height_recomposes_only_its_paragraph() {
+    use crate::document_core::queries::rendering::SECTION_COMPOSES;
+    let mut core = DocumentCore::new_empty();
+    core.create_blank_document_native().unwrap();
+    let line = "자란 표 높이 맞춤의 조판이 구역 전체 조판과 같은지 보는 긴 문단입니다. ".repeat(4);
+    for i in 0..40 {
+        core.insert_text_native(0, i, 0, &line).unwrap();
+        core.split_paragraph_native(0, i, line.chars().count(), None).unwrap();
+    }
+    core.create_table_native(0, 20, 0, 12, 3).unwrap();
+    let bytes = core.export_hwp_native().unwrap();
+    let mut a = peer(DocumentCore::from_bytes(&bytes).unwrap(), 0, &Value::Null, false);
+    let mut b = peer(DocumentCore::from_bytes(&bytes).unwrap(), 0, &Value::Null, false);
+    lease(&mut a, 10_000);
+    lease(&mut b, 20_000);
+    let mut hub = Hub::new(2);
+    let (pi, ci, ..) = table_of(&a.core);
+    let screens = |c: &DocumentCore| -> Vec<String> {
+        (0..c.page_count()).map(|n| c.render_page_svg_native(n).unwrap()).collect()
+    };
+    let height = |c: &DocumentCore| match &c.document.sections[0].paragraphs[pi].controls[ci] {
+        crate::model::control::Control::Table(t) => t.common.height,
+        _ => unreachable!(),
+    };
+    for i in 0..3 {
+        let h = height(&a.core);
+        a.core.insert_text_in_cell_native(0, pi, ci, 7, 0, 0, &format!("{i} 칸 안에서 줄이 늘어나는 긴 글 ").repeat(30)).unwrap();
+        let before = SECTION_COMPOSES.with(|n| n.get());
+        assert_eq!(a.s.edited(&mut a.core, false, 0.0), Edited::Sent);
+        let n = SECTION_COMPOSES.with(|n| n.get()) - before;
+        assert!(height(&a.core) > h, "{i}: 표가 커진다");
+        assert_eq!(n, 0, "{i}: 구역 전체 조판");
+        hub.collect(0, &mut a);
+        hub.deliver(0, &mut a);
+        hub.deliver(1, &mut b);
+        assert!(!b.s.resyncing());
+        assert_eq!(a.s.st.canon(), b.s.st.canon());
+        assert_eq!(height(&a.core), height(&b.core));
+        let got = screens(&a.core);
+        a.core.rebuild_section(0);
+        assert!(got == screens(&a.core), "{i}: 화면이 전체 다시 짠 것과 같다");
+    }
+}
+
 /// 큰 문서에서 키 하나(잡기·보내기)와 받은 변경 하나(반영·맞춤)에 드는 시간. 숫자는 메모(sim-impl-hwp.md)에 적는다.
 /// 서식표가 큰 문서(글자 모양 약 2,000개)와 200행 표 하나를 넣어, 표 칸 받기·손댄 큰 표 뒤 키·한 메시지에 변경
 /// 여럿·보기 전용 받기·HWPX 저장을 함께 잰다.
