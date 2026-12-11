@@ -406,3 +406,15 @@ test('bridge: 보기 전용인데 세션이 없으면 저장본 요청은 not-sy
   await wait();
   assert.deepEqual(s.posted.map((m) => m.reason), ['not-sync']);
 });
+
+test('서버가 준 숫자 conn 커서도 그린다', () => {
+  const s = setup();
+  openSync(s.c);
+  s.c.handle(state(0));
+  s.c.handle({ type: 'hwpcraft:collab-cursors', cursors: [
+    { conn: 7, user: 'u', name: '을', color: '#0a0', role: 'edit', region: 'doc', pos: { anchor: { k: 'b:1', p: 3 }, head: { k: 'b:1', p: 3 } } },
+    { conn: 1.5, user: 'v', name: '틀림', color: '#000', role: 'edit', region: 'doc', pos: { head: { k: 'b:1', p: 1 } } },
+  ] });
+  assert.equal(s.drawn.at(-1).length, 1);
+  assert.deepEqual({ ...s.drawn.at(-1)[0], anchor: undefined }, { conn: '7', name: '을', color: '#0a0', anchor: undefined, head: { sectionIndex: 0, paragraphIndex: 0, charOffset: 3 } });
+});

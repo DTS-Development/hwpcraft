@@ -269,13 +269,15 @@ export function createCollabSync(deps: CollabSyncDeps) {
     if (!cursorsOn || !Array.isArray(list)) return;
     const next = new Map<string, { name: string; color: string; anchor: Pos | null; head: Pos | null }>();
     for (const c of list as Array<Record<string, unknown>>) {
-      if (typeof c?.conn !== 'string' || c.region !== 'doc') continue;
+      // 서버(doc-sync)는 conn을 정수로 준다. 문자열도 받고, 키는 문자열로 맞춘다.
+      const conn = typeof c?.conn === 'string' ? c.conn : num(c?.conn) !== undefined ? String(c.conn) : null;
+      if (conn === null || c.region !== 'doc') continue;
       const pos = (c.pos ?? {}) as Record<string, unknown>;
       const asPos = (v: unknown): Pos | null => {
         const o = v as Record<string, unknown> | null;
         return o && typeof o.k === 'string' && num(o.p) !== undefined ? { k: o.k, p: o.p as number } : null;
       };
-      next.set(c.conn, {
+      next.set(conn, {
         name: typeof c.name === 'string' ? c.name : '',
         color: typeof c.color === 'string' ? c.color : '#888',
         anchor: asPos(pos.anchor),
