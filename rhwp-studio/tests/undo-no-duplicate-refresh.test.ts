@@ -17,11 +17,15 @@ const src = (rel: string) => readFileSync(join(rootDir, rel), 'utf8');
 
 test('afterEdit 이 document-mutated·document-changed 를 모두 emit 한다(전제)', () => {
   const ih = src('src/engine/input-handler.ts');
-  const idx = ih.indexOf("this.eventBus.emit('document-mutated', 'input-handler-edit');");
-  assert.notEqual(idx, -1, 'afterEdit 의 document-mutated emit');
+  // PPM: afterEdit 은 이유(reason, 기본 'input-handler-edit', 동시 편집 받은 변경은 collab-remote)를 실어 emit 한다.
+  // 같은 리터럴('input-handler-edit')을 쓰는 afterPageLocalEdit 와 헷갈리지 않게 afterEdit 본문에서 찾는다.
+  const body = ih.indexOf('private afterEdit(');
+  assert.notEqual(body, -1, 'afterEdit 정의');
+  const idx = ih.indexOf("this.eventBus.emit('document-mutated', reason);", body);
+  assert.ok(idx !== -1 && idx < ih.indexOf('private afterPageLocalEdit(', body), 'afterEdit 의 document-mutated emit');
   assert.match(
     ih.slice(idx, idx + 200),
-    /emit\('document-changed'\)/,
+    /emit\('document-changed'(?:,[^)]*)?\)/,
     'afterEdit 은 document-changed 도 이어서 emit 한다',
   );
 });
