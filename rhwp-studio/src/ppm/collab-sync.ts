@@ -115,7 +115,11 @@ export function createCollabSync(deps: CollabSyncDeps) {
   let lateMerge = false;
   /** 세션에 아직 알리지 않은 문서 변경이 있을 수 있다. */
   let dirty = false;
-  let held: Record<string, unknown>[] = [];
+  /** 열기·조합 중에 쥔 메시지. after: 그 메시지가 올 때까지 시작된 열기 수(그 열기들이 끝나야 푼다). */
+  let held: Array<{ d: Record<string, unknown>; after: number }> = [];
+  /** 시작·끝난 열기 수. 다시 열기(reload) 앞에 온 reset이 그 다시 열기보다 먼저 처리되게 쥔 메시지를 열기 단위로 푼다. */
+  let started = 0;
+  let done = 0;
   let timer: unknown = null;
   let hold = false;
   /** 마지막으로 보낸 내 커서(region null이면 null). 보낸 적 없으면 undefined. */
@@ -262,7 +266,8 @@ export function createCollabSync(deps: CollabSyncDeps) {
   }
 
   function release(): void {
-    while (opening === 0 && !composing && held.length > 0) handleNow(held.shift()!);
+    // 모든 열기가 끝날 때까지 미루면 첫 열기 중에 온 reset이 다시 열기 뒤로 밀려 엔진을 만들지 못한다(늦은 참가 멈춤).
+    while (!composing && held.length > 0 && held[0]!.after <= done) handleNow(held.shift()!.d);
   }
 
   function onCursors(list: unknown): void {
@@ -324,11 +329,13 @@ export function createCollabSync(deps: CollabSyncDeps) {
     /** open 메시지를 받은 순간(문서를 바꾸기 전). 그 뒤 collab-* 는 열기가 끝날 때까지 쥔다. */
     opening(): void {
       opening += 1;
+      started += 1;
     },
 
     /** 열기가 끝났다. 실패면 앞 문서와 세션이 그대로다. */
     opened(ok: boolean, flags: OpenFlags): void {
       opening = Math.max(0, opening - 1);
+      done += 1;
       if (ok) {
         const had = engine !== null || pendingReset !== null;
         on = flags.sync || had;
@@ -358,7 +365,7 @@ export function createCollabSync(deps: CollabSyncDeps) {
     handle(d: Record<string, unknown>): void {
       const kind = typeof d.type === 'string' ? d.type.slice(PREFIX.length + 1) : '';
       if (!HANDLED.has(kind)) return;
-      if (opening > 0 || composing) { held.push(d); return; }
+      if (opening > 0 || composing) { held.push({ d, after: started }); return; }
       handleNow(d);
     },
 

@@ -421,3 +421,52 @@ test('서버가 준 숫자 conn 커서도 그린다', () => {
   assert.equal(s.drawn.at(-1).length, 1);
   assert.deepEqual({ ...s.drawn.at(-1)[0], anchor: undefined }, { conn: '7', name: '을', color: '#0a0', anchor: undefined, head: { sectionIndex: 0, paragraphIndex: 0, charOffset: 3 } });
 });
+
+// 늦은 참가(F1): 원본을 여는 중에 welcome(reset)이 오면 bridge는 sync-state(reset)·다시 열기(저장본)·apply 순서로 보낸다.
+// 쥐어 둔 메시지는 그보다 앞선 열기가 끝나면 바로 풀어야 reset이 다시 열기 앞에 놓인다(모든 열기가 끝날 때까지 미루면 엔진을 영영 만들지 않는다).
+const syncOn = { sync: true, cursors: false, readOnly: false };
+
+test('늦은 참가: 첫 열기 중에 온 reset은 그 뒤 다시 열기(저장본)에 얹고, 뒤따른 변경을 적용한다', () => {
+  const s = setup();
+  s.c.opening(); // open#1 원본
+  s.c.handle(state(4, true));
+  s.c.opening(); // open#2 저장본(reload)
+  s.c.handle({ ...apply, changes: [{ rev: 5 }] });
+  s.c.opened(true, syncOn); // open#1 끝: reset만 풀려 다시 열기를 기다린다
+  assert.deepEqual(s.log, []);
+  s.c.opened(true, syncOn); // open#2 끝: 저장본으로 엔진을 만들고 쥐어 둔 변경을 넣는다
+  assert.deepEqual(s.log.slice(0, 2), ['create:4:{"ids":[]}:false', 'message:hwpcraft:collab-apply']);
+  assert.equal(s.c.active(), true);
+  assert.equal(s.holds.at(-1), false);
+});
+
+test('늦은 참가: 쥔 메시지는 도착 순서를 지키고, 앞선 열기가 끝난 것만 푼다', () => {
+  const s = setup();
+  s.c.opening(); // open#1
+  s.c.handle(state(4, true));
+  s.c.opening(); // open#2
+  s.c.handle({ ...apply, changes: [{ rev: 5 }] });
+  s.c.handle({ ...apply, changes: [{ rev: 6 }] });
+  s.c.opened(true, syncOn);
+  // open#2가 아직이면 그 뒤에 온 apply는 쥔 채로 둔다(엔진이 없어 버려지지 않게).
+  assert.deepEqual(s.log, []);
+  s.c.opened(true, syncOn);
+  assert.deepEqual(s.log.filter((l) => !l.startsWith('caret') && l !== 'changed'), ['create:4:{"ids":[]}:false', 'message:hwpcraft:collab-apply', 'message:hwpcraft:collab-apply']);
+});
+
+test('늦은 참가: 다시 열기가 실패해도(opened(false)) 쥔 메시지를 풀어 쌓아 두지 않는다', () => {
+  const s = setup();
+  s.c.opening(); // open#1
+  s.c.handle(state(4, true));
+  s.c.opening(); // open#2
+  s.c.handle(apply);
+  s.c.opened(true, syncOn);
+  s.c.opened(false, syncOn); // 다시 열기 실패: 앞 문서 그대로, reset은 다음 다시 열기를 기다린다
+  assert.deepEqual(s.log, []);
+  // 다음 다시 열기가 성공하면 기다리던 reset으로 엔진을 만든다(쥔 것이 남아 있지 않아 바로 처리된다).
+  s.c.opening();
+  s.c.opened(true, syncOn);
+  assert.deepEqual(s.log.slice(0, 1), ['create:4:{"ids":[]}:false']);
+  s.c.handle(apply);
+  assert.ok(s.log.includes('message:hwpcraft:collab-apply'));
+});
