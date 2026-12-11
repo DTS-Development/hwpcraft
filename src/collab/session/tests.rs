@@ -2175,6 +2175,42 @@ fn a_received_edit_keeps_the_senders_line_positions() {
     }
 }
 
+/// 한 메시지에 변경이 여럿 와도 쪽 나누기는 끝에 한 번이다(W3). 화면은 전체를 다시 짠 것과 같다.
+#[test]
+fn many_changes_in_one_message_paginate_once() {
+    use crate::document_core::queries::rendering::PAGINATIONS;
+    let mut core = DocumentCore::new_empty();
+    core.create_blank_document_native().unwrap();
+    for i in 0..6 {
+        core.insert_text_native(0, i, 0, &"한 메시지에 여러 변경을 받는 문단. ".repeat(6)).unwrap();
+        core.split_paragraph_native(0, i, 1, None).unwrap();
+    }
+    let bytes = core.export_hwp_native().unwrap();
+    let mut a = peer(DocumentCore::from_bytes(&bytes).unwrap(), 0, &Value::Null, false);
+    let mut b = peer(DocumentCore::from_bytes(&bytes).unwrap(), 0, &Value::Null, false);
+    lease(&mut a, 10_000);
+    lease(&mut b, 20_000);
+    let mut hub = Hub::new(2);
+    for i in 0..5 {
+        a.core.insert_text_native(0, i, 0, "다").unwrap();
+        assert_eq!(a.s.edited(&mut a.core, false, 0.0), Edited::Sent);
+        hub.collect(0, &mut a);
+        hub.deliver(0, &mut a);
+    }
+    let before = PAGINATIONS.with(|n| n.get());
+    hub.deliver(1, &mut b);
+    let n = PAGINATIONS.with(|n| n.get()) - before;
+    assert!(!b.s.resyncing());
+    assert_eq!(n, 1, "쪽 나누기 횟수");
+    assert_eq!(a.s.st.canon(), b.s.st.canon());
+    let screens = |c: &DocumentCore| -> Vec<String> {
+        (0..c.page_count()).map(|n| c.render_page_svg_native(n).unwrap()).collect()
+    };
+    let got = screens(&b.core);
+    b.core.rebuild_section(0);
+    assert!(got == screens(&b.core), "화면이 전체 다시 짠 것과 같다");
+}
+
 /// 키마다 하는 잡기는 서식표에 새로 생긴 항목만 본다(W2). 새 글자 모양은 그래도 함께 간다.
 #[test]
 fn a_key_looks_only_at_new_format_entries() {

@@ -526,59 +526,18 @@ impl Session {
         let Some(changes) = m.get("changes").and_then(Value::as_array) else {
             return;
         };
+        // 되돌림·변경·겹친 개체 지우기는 쪽을 나누지 않고 반영한 뒤 끝에 한 번 나눈다(W3). 맞춤 잡기(settle)는
+        // 그 뒤에: 쪽 나누기가 쪽 필드 값을 문서에 적고, 잡기가 그 문서를 본다.
         let mut applied = false;
-        let mut moved = false;
-        if self.view_fix {
-            let back = state_diff(&self.st, &self.confirmed);
-            if let Err(err) = apply_remote(&mut self.st, core, &back) {
-                return self.resync(&format!("보기 전용 맞춤을 되돌리지 못했다: {err}"));
-            }
-            shift(&mut self.tracked, &back);
-            self.view_fix = false;
-            applied = true;
+        let batch = core.batch_mode;
+        core.batch_mode = true;
+        let r = self.take_changes(core, changes, &mut applied);
+        core.batch_mode = batch;
+        if applied && !batch {
+            core.paginate();
         }
-        for c in changes {
-            let rev = c.get("rev").and_then(Value::as_u64);
-            let ops = c.pointer("/data/ops").cloned().and_then(wire_in);
-            let (Some(rev), Some(ops)) = (rev, ops) else {
-                return self.resync("호스트가 준 변경을 읽지 못했다");
-            };
-            let e = Entry {
-                rev,
-                base: c.get("baseRev").and_then(Value::as_u64).unwrap_or(0),
-                own: c.get("own").and_then(Value::as_bool) == Some(true),
-                ops,
-            };
-            let r = match self.sc.receive(&e) {
-                Ok(r) => r,
-                Err(err) => return self.resync(&err.to_string()),
-            };
-            if r.own {
-                self.stale_at = None;
-                self.ops_cap = None;
-            }
-            for op in &r.confirmed {
-                if let Err(err) = self.confirmed.apply(op) {
-                    return self.resync(&format!("확정 상태에 반영하지 못했다: {err}"));
-                }
-            }
-            moved |= !r.confirmed.is_empty();
-            if r.local.is_empty() {
-                continue;
-            }
-            self.touched = true;
-            if let Err(err) = check_growth(&self.st, &r.local).and_then(|()| apply_remote(&mut self.st, core, &r.local)) {
-                return self.resync(&format!("받은 변경을 반영하지 못했다: {err}"));
-            }
-            shift(&mut self.tracked, &r.local);
-            self.hist.rebase(&r.local);
-            applied = true;
-        }
-        if moved {
-            match self.drop_dup_objs(core) {
-                Ok(fixed) => applied |= fixed,
-                Err(err) => return self.resync(&err),
-            }
+        if let Err(err) = r {
+            return self.resync(&err);
         }
         // 반영 뒤 저장본 맞춤은 묶음 끝에 한 번(문서 전체를 잡는다): 모든 쪽이 같은 값을 낸다. 내 편집이 아니니
         // 되돌리기 목록은 그 위로 옮긴다.
@@ -590,6 +549,54 @@ impl Session {
         if let Some(f) = m.get("floor").and_then(Value::as_u64) {
             self.sc.set_floor(f);
         }
+    }
+
+    /// [`Self::apply_changes`]의 반영 부분. 문서를 바꿨으면 `applied`를 세운다(실패해도 그 앞까지).
+    fn take_changes(&mut self, core: &mut DocumentCore, changes: &[Value], applied: &mut bool) -> Result<(), String> {
+        let mut moved = false;
+        if self.view_fix {
+            let back = state_diff(&self.st, &self.confirmed);
+            *applied = true;
+            apply_remote(&mut self.st, core, &back).map_err(|err| format!("보기 전용 맞춤을 되돌리지 못했다: {err}"))?;
+            shift(&mut self.tracked, &back);
+            self.view_fix = false;
+        }
+        for c in changes {
+            let rev = c.get("rev").and_then(Value::as_u64);
+            let ops = c.pointer("/data/ops").cloned().and_then(wire_in);
+            let (Some(rev), Some(ops)) = (rev, ops) else {
+                return Err("호스트가 준 변경을 읽지 못했다".into());
+            };
+            let e = Entry {
+                rev,
+                base: c.get("baseRev").and_then(Value::as_u64).unwrap_or(0),
+                own: c.get("own").and_then(Value::as_bool) == Some(true),
+                ops,
+            };
+            let r = self.sc.receive(&e).map_err(|err| err.to_string())?;
+            if r.own {
+                self.stale_at = None;
+                self.ops_cap = None;
+            }
+            for op in &r.confirmed {
+                self.confirmed.apply(op).map_err(|err| format!("확정 상태에 반영하지 못했다: {err}"))?;
+            }
+            moved |= !r.confirmed.is_empty();
+            if r.local.is_empty() {
+                continue;
+            }
+            self.touched = true;
+            // 실패한 반영도 문서를 일부 바꿨을 수 있다.
+            *applied = true;
+            check_growth(&self.st, &r.local).map_err(|err| format!("받은 변경을 반영하지 못했다: {err}"))?;
+            apply_remote(&mut self.st, core, &r.local).map_err(|err| format!("받은 변경을 반영하지 못했다: {err}"))?;
+            shift(&mut self.tracked, &r.local);
+            self.hist.rebase(&r.local);
+        }
+        if moved {
+            *applied |= self.drop_dup_objs(core)?;
+        }
+        Ok(())
     }
 
     /// 둘이 같은 개체를 함께 지운 뒤 함께 되돌리는 등 동시에 같은 개체를 다시 넣으면, 글 embed는 id로 같은 것을

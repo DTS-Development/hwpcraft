@@ -5432,6 +5432,8 @@ impl DocumentCore {
     /// 측정 통일(B). `paginate_pass` 의 `force_break_before` 훅과 `LayoutOverflow` 의
     /// section_index/is_first_in_column 계측은 측정 통일 작업의 진단·후속용으로 유지한다.
     pub(crate) fn paginate(&mut self) {
+        #[cfg(test)]
+        PAGINATIONS.with(|n| n.set(n.get() + 1));
         match self.paginate_with_storage(&crate::storage::Unbounded) {
             Ok(v) => v,
             Err(never) => match never {},
@@ -10715,4 +10717,10 @@ mod tests {
             );
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `paginate` 횟수(동시 편집 받기 시험용).
+    pub(crate) static PAGINATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
