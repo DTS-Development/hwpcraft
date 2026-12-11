@@ -39,7 +39,7 @@ function fakeEngine(log: string[], opts: { readOnly: boolean }) {
   return { engine, state };
 }
 
-function setup() {
+function setup(fails: unknown[] = []) {
   const log: string[] = [];
   const posted: any[] = [];
   const holds: boolean[] = [];
@@ -50,6 +50,7 @@ function setup() {
     post: (m) => posted.push(m),
     create: (rev, _f, meta, readOnly) => {
       log.push(`create:${rev}:${meta}:${readOnly}`);
+      if (fails.length > 0) throw fails.shift();
       const e = fakeEngine(log, { readOnly });
       engines.push(e);
       return e.engine;
@@ -340,4 +341,38 @@ test('열기가 둘 겹치면 둘 다 끝난 뒤 쥔 메시지를 처리한다',
   assert.ok(!s.log.includes('message:hwpcraft:collab-apply'));
   s.c.opened(false, { sync: true, cursors: true, readOnly: false });
   assert.ok(s.log.includes('message:hwpcraft:collab-apply'));
+});
+
+test('시작 실패: 오류 문자열 그대로 collab-start-failed를 보내고, 다음 reset·다시 열기에서 다시 만든다', () => {
+  const s = setup(['show-failed: 저장본의 보이는 차이를 반영하지 못했다']);
+  openSync(s.c);
+  s.c.handle(state(3));
+  assert.deepEqual(s.posted, [{ type: 'hwpcraft:collab-start-failed', error: 'show-failed: 저장본의 보이는 차이를 반영하지 못했다' }]);
+  // 세션이 없으니 편집은 막힌 채이고 받은 변경은 버린다.
+  assert.deepEqual(s.holds, [true]);
+  assert.equal(s.c.active(), false);
+  s.c.handle(apply);
+  assert.ok(!s.log.some((l) => l.startsWith('message:')));
+  // 브리지: resync → reset 상태(hidden 뺀 meta) → 다시 열기 → 뒤 변경.
+  s.c.handle({ type: 'hwpcraft:collab-sync-state', rev: 3, reset: true, meta: { ids: [] } });
+  assert.equal(s.engines.length, 0);
+  s.c.opening();
+  s.c.handle(apply);
+  s.c.opened(true, { sync: true, cursors: true, readOnly: false });
+  assert.equal(s.engines.length, 1);
+  assert.deepEqual(s.log.filter((l) => l.startsWith('create:')), ['create:3:{"ids":[]}:false', 'create:3:{"ids":[]}:false']);
+  assert.equal(s.c.active(), true);
+  assert.equal(s.holds.at(-1), false);
+  assert.ok(s.log.includes('message:hwpcraft:collab-apply'));
+});
+
+test('시작 실패: Error는 message를, 두 번째 실패도 다시 알린다', () => {
+  const s = setup([new Error('meta: 틀린 JSON'), 'show-failed: again']);
+  openSync(s.c);
+  s.c.handle(state(1));
+  s.c.handle(state(2, true));
+  s.c.opening();
+  s.c.opened(true, { sync: true, cursors: false, readOnly: false });
+  assert.deepEqual(s.posted.map((m) => m.error), ['meta: 틀린 JSON', 'show-failed: again']);
+  assert.equal(s.c.active(), false);
 });

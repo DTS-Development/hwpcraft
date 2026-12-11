@@ -210,8 +210,12 @@ export function createCollabSync(deps: CollabSyncDeps) {
         engine = deps.create(r.rev, r.floor, r.meta, readOnly);
       } catch (e) {
         // 이 문서로는 동시 편집을 시작하지 못한다. 편집은 막힌 채로 둔다(따로 고친 내용이 서버와 갈라지지 않게).
+        // 호스트에 오류 문자열 그대로 알린다(show-failed면 호스트가 숨은 자료 없이 다시 연다). 세션이 없으므로
+        // 그 뒤 reset 상태가 오면 다시 열기를 기다렸다가(pendingReset) 새 문서로 다시 만든다.
         console.error('[hwpcraft] 동시 편집 시작 실패', e);
         deps.notice?.('동시 편집을 시작하지 못했습니다');
+        const error = typeof e === 'string' ? e : e instanceof Error ? e.message : String(e);
+        deps.post({ type: `${PREFIX}:collab-start-failed`, error });
         return;
       }
       take(engine.pump(deps.now()));
