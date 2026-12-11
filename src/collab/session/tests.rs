@@ -1518,6 +1518,33 @@ fn a_viewer_does_not_double_a_fix_that_an_editor_sends() {
     assert_eq!(peers[2].s.st.canon(), peers[2].s.confirmed.canon(), "보기 전용 상태 = 확정 상태");
 }
 
+/// 보기 전용 쪽 저장본으로 늦게 온 쪽도 확정 상태에서 시작한다(결정 31). 혼자 잡은 맞춤(view_fix)은 미확정 편집이
+/// 아니라 되돌리지 않고 저장한다. 문서가 확정 상태를 그대로 담지 못하는 맞춤(빈 칸의 문단 하나)이라서, 확정 상태와의
+/// 차이는 `id_table`이 숨은 자료로 싣는다.
+#[test]
+fn a_viewer_snapshot_leaves_out_its_own_fix() {
+    for hwpx in [false, true] {
+        let (mut w, mut peers) = group(2, mixed_doc);
+        peers.push(peer(mixed_doc(), 0, &Value::Null, true));
+        w.seen.push(0);
+        let st = &peers[0].s.st;
+        let cell = st.text.0.keys().find(|k| k.starts_with("c:")).unwrap().clone();
+        let mut d = Delta::new();
+        d.push(DOp::Delete(st.story(&cell).target_len()));
+        let wipe = json!({ "seq": 1, "data": { "ops": wire_out(&[text_op(&cell, d)]) } });
+        w.log.push((0, 99, wipe));
+        w.deliver(2, &mut peers[2], 1);
+        let v = &peers[2];
+        assert!(v.s.view_fix, "보기 전용이 맞춤을 혼자 잡았다");
+        assert_ne!(v.s.st.canon(), v.s.confirmed.canon());
+        let (bytes, meta, rev, warns) = v.s.snapshot(&v.core, hwpx).unwrap();
+        assert!(known(&warns), "{warns:?}");
+        let mut core = DocumentCore::from_bytes(&bytes).unwrap();
+        let late = Session::start(&mut core, rev, Some(rev), &wire(&meta), false).unwrap();
+        assert_eq!(late.st.canon(), v.s.confirmed.canon(), "늦게 온 쪽 상태 = 확정 상태 (hwpx {hwpx})");
+    }
+}
+
 /// 저장본 서식표에는 확정 상태에 없는 서식(미확정 편집이 만든 것 — 저장할 때 걷어 내도 서식표에는 남는다)이 있을
 /// 수 있다. 늦게 온 쪽이 그것을 `k:`로 갖고 있으면 같은 서식을 쓸 때 남에게 서식 내용을 보내지 않아, 받은 쪽이
 /// 서식을 찾지 못한다. 숨은 자료가 그 `k:`를 지워 보내 늦게 온 쪽이 서식 내용을 함께 보내게 한다.
