@@ -9,7 +9,7 @@
 //! 편집기는 명령이 끝날 때마다 [`Session::edited`]로 문서가 달라진 만큼을 잡는다. id가 모자라면 그 편집은 문서에
 //! 남겨 둔 채 받은 변경을 붙들고 임대를 청하며, 임대가 오면 다시 잡는다(잡기는 차분이라 한 번만 나간다).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use craft_collab_ot::client::{Entry, SyncClient};
 use craft_collab_ot::core::{transform_seq, Doc, Invert};
@@ -26,7 +26,7 @@ use super::history::History;
 use super::object::{inner_key, inner_owner};
 use super::state::{text_op, Counter, HwpDoc, HwpOp, IdGen, KeyedSeq};
 use super::story::{obj_ids, obj_kinds};
-use super::table::{cell_key, check_growth, cols_key, rows_key, Layout};
+use super::table::{cell_key, check_growth, cols_key, max_grow, rows_key, sent_growth, Layout};
 use crate::document_core::DocumentCore;
 
 /// 메시지 접두어.
@@ -414,13 +414,26 @@ impl Session {
         }
         self.hold_until = None;
         let cap = self.ops_cap.unwrap_or(MAX_BUNDLE_OPS);
-        // 크기 상한 안에서 앞에서부터.
+        // 크기 상한 안에서 앞에서부터. 받는 쪽이 묶음 하나로 표를 키우는 칸 수 상한(`check_growth`)도 넘지 않게
+        // 나눈다. 행·열 하나를 넣는 op 하나는 상한보다 작으니 늘 나눌 수 있다.
         let mut n = 0;
         let mut size = 0;
+        let mut add: HashMap<&str, (usize, usize)> = HashMap::new();
         for op in self.sc.buffered().iter().take(cap) {
             size += op_bytes(op);
             if n > 0 && size > MAX_BUNDLE_BYTES {
                 break;
+            }
+            if let HwpOp::Seq(KeyedSeq { key, op: SeqOp::Ins { .. } }) = op {
+                let line = key.strip_prefix("rows:").map(|t| (t, true)).or_else(|| key.strip_prefix("cols:").map(|t| (t, false)));
+                if let Some((t, row)) = line {
+                    let e = add.entry(t).or_default();
+                    if row { e.0 += 1 } else { e.1 += 1 }
+                    let grown: usize = add.iter().map(|(t, &(r, c))| sent_growth(&self.st, t, r, c)).sum();
+                    if n > 0 && grown > max_grow() {
+                        break;
+                    }
+                }
             }
             n += 1;
         }

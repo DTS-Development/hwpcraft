@@ -1019,6 +1019,36 @@ fn table_of(core: &DocumentCore) -> (usize, usize, u16, u16) {
     (pi, ci, t.row_count, t.col_count)
 }
 
+/// 한 편집이 상한보다 많은 칸을 늘려도(65,537칸 같은) 보내는 쪽이 상한 아래 묶음으로 나눠 보내므로 받는 쪽은
+/// resync하지 않는다. 되돌리기도 같다. 시험은 상한을 4칸으로 낮추고 행 셋(9칸)을 한 편집으로 넣는다.
+#[test]
+fn a_big_growth_is_sent_in_bundles_under_the_cap() {
+    crate::collab::table::GROW_CAP.with(|c| c.set(4));
+    let (mut w, mut peers) = group(2, crate::collab::table::tests::table_doc);
+    let (pi, ci, nr, _) = table_of(&peers[0].core);
+    act(&mut w, 0, &mut peers[0], |d| {
+        for _ in 0..3 {
+            d.insert_table_row_native(0, pi, ci, 0, true).unwrap();
+        }
+    });
+    sync(&mut w, &mut peers, 2);
+    assert!(!peers[1].s.resyncing(), "받는 쪽이 resync하지 않는다");
+    assert_eq!(table_of(&peers[1].core).2, nr + 3);
+    // 행 셋을 지웠다가 되돌리면 9칸이 다시 는다.
+    act(&mut w, 1, &mut peers[1], |d| {
+        for _ in 0..3 {
+            d.delete_table_row_native(0, pi, ci, 0).unwrap();
+        }
+    });
+    sync(&mut w, &mut peers, 2);
+    undo_now(&mut w, 1, &mut peers[1], false);
+    sync(&mut w, &mut peers, 2);
+    crate::collab::table::GROW_CAP.with(|c| c.set(crate::collab::table::MAX_GROW_CELLS));
+    assert!(!peers[0].s.resyncing(), "되돌리기를 받은 쪽도 resync하지 않는다");
+    assert_eq!(table_of(&peers[0].core).2, nr + 3);
+    assert_eq!(cell_texts(&peers[0].core), cell_texts(&peers[1].core));
+}
+
 /// 한 번에 키우는 칸 수 상한은 받은 자료에만 건다: 내 미확정 행 지우기를 되돌려 저장본을 만들거나, 내 행 지우기를
 /// 되돌리는 것은 상한보다 많은 칸을 다시 넣어도 된다(sec S3).
 #[test]

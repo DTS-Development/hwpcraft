@@ -784,11 +784,19 @@ thread_local! {
     pub static GROW_CAP: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_GROW_CELLS) };
 }
 
-fn max_grow() -> usize {
+pub(crate) fn max_grow() -> usize {
     #[cfg(test)]
     return GROW_CAP.with(|c| c.get());
     #[cfg(not(test))]
     MAX_GROW_CELLS
+}
+
+/// 보낼 묶음이 표 `t`에 행 `r`개·열 `c`개를 넣을 때 받는 쪽이 셀 칸 수의 어림. `st`는 이미 그 넣기를 반영한
+/// 내 상태라 지금 크기에서 넣은 만큼 뺀 크기를 받기 전 크기로 본다.
+pub fn sent_growth(st: &HwpDoc, t: &str, r: usize, c: usize) -> usize {
+    let len = |k: String| st.seqs.get(&k).map_or(0, |s| s.0.len());
+    let (nr, nc) = (len(format!("rows:{t}")).max(r), len(format!("cols:{t}")).max(c));
+    nr * nc - (nr - r) * (nc - c)
 }
 
 /// 받은 `ops`를 `st`에 얹으면 표들에 더해지는 칸 수가 [`MAX_GROW_CELLS`] 안인지, 얹기 전에 본다. 행·열 넣기만
