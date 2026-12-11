@@ -504,8 +504,8 @@ impl Session {
             let mut st = self.st.clone();
             // 저장하고 다시 연 사본은 상태와 조금 다를 수 있다(HWPX는 빈 칸 문단의 모양 열쇠가 바뀐다). 되돌림은 문서가
             // 상태와 같다고 보고 맞추니, 상태 사본을 먼저 사본에 맞춘다(결정 34). 잃은 차이는 아래 `id_table`이 확정
-            // 상태와 견주어 싣는다.
-            if !inv.is_empty() {
+            // 상태와 견주어 싣는다. HWP는 다시 연 사본이 상태와 같아 건너뛴다(문서 전체를 잡는 비용).
+            if hwpx && !inv.is_empty() {
                 capture_step(&mut st, &mut snap, &mut Counter(SCRATCH_IDS))?;
             }
             apply_remote(&mut st, &mut snap, &inv)?;
@@ -980,37 +980,53 @@ pub fn id_table(live: &HwpDoc, snap: &mut DocumentCore) -> Result<(Vec<u64>, hid
                 !k.starts_with(super::formats::K_PREFIX) && !k.starts_with("bin:")
             })
             .collect();
-        // 저장본에 바이트가 없는 그림 자료는 어차피 싣지 못한다(따로 경고): 그것만 다른 것은 맞은 것으로 본다.
-        let want = if carried.lost_bins.is_empty() {
-            std::borrow::Cow::Borrowed(live)
+        // 받는 쪽이 거절할 만큼 보이는 표를 키우면 숨은 자료를 통째로 싣지 않는다(meta 한도를 넘을 때와 같다).
+        // show를 반영한 상태는 확정 상태와 표가 같으니 `live`로 잰다.
+        let added = hidden::show_growth(base, live, &carried.show);
+        if added > hidden::max_show() {
+            warns.push(format!(
+                "보이는 차이가 보이는 표를 칸 {added}개 키워(상한 {}) 숨은 자료를 싣지 않았다",
+                hidden::max_show()
+            ));
+            carried = hidden::Carried {
+                skipped: std::mem::take(&mut carried.skipped),
+                lost_bins: std::mem::take(&mut carried.lost_bins),
+                ..Default::default()
+            };
+            probe = None;
         } else {
-            let mut w = live.clone();
-            for k in &carried.lost_bins {
-                w.reg.0.remove(k);
-            }
-            std::borrow::Cow::Owned(w)
-        };
-        let landed = lay(&carried).and_then(|(mut p, l)| {
-            let show = l.map(|l| l.show).unwrap_or_default();
-            land_show(&mut p, snap, &show)?;
-            if same_but_formats(&p, &want) {
-                Ok(p)
+            // 저장본에 바이트가 없는 그림 자료는 어차피 싣지 못한다(따로 경고): 그것만 다른 것은 맞은 것으로 본다.
+            let want = if carried.lost_bins.is_empty() {
+                std::borrow::Cow::Borrowed(live)
             } else {
-                Err("확정 상태가 되지 않는다".into())
-            }
-        });
-        match landed {
-            Ok(p) => {
-                carried.skipped.clear();
-                probe = Some(p);
-                // 위에서 확정 상태와 견줬다(`want`는 잃은 그림 자료만 뺀 것: 잃은 것이 있으면 아래 확인을 하지 않는다).
-                same = true;
-            }
-            Err(e) => {
-                carried.show.clear();
-                // show 없이는 글이 쓰는 서식을 지울 수 없다: 지우기를 빼야 받는 쪽이 나머지 숨은 자료를 얹는다.
-                carried.ops = kept_ops;
-                warns.push(format!("보이는 차이 {}개를 싣지 못했다: {e}", carried.skipped.len()));
+                let mut w = live.clone();
+                for k in &carried.lost_bins {
+                    w.reg.0.remove(k);
+                }
+                std::borrow::Cow::Owned(w)
+            };
+            let landed = lay(&carried).and_then(|(mut p, l)| {
+                let show = l.map(|l| l.show).unwrap_or_default();
+                land_show(&mut p, snap, &show)?;
+                if same_but_formats(&p, &want) {
+                    Ok(p)
+                } else {
+                    Err("확정 상태가 되지 않는다".into())
+                }
+            });
+            match landed {
+                Ok(p) => {
+                    carried.skipped.clear();
+                    probe = Some(p);
+                    // 위에서 확정 상태와 견줬다(`want`는 잃은 그림 자료만 뺀 것: 잃은 것이 있으면 아래 확인을 하지 않는다).
+                    same = true;
+                }
+                Err(e) => {
+                    carried.show.clear();
+                    // show 없이는 글이 쓰는 서식을 지울 수 없다: 지우기를 빼야 받는 쪽이 나머지 숨은 자료를 얹는다.
+                    carried.ops = kept_ops;
+                    warns.push(format!("보이는 차이 {}개를 싣지 못했다: {e}", carried.skipped.len()));
+                }
             }
         }
     }

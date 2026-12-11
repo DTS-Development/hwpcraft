@@ -32,11 +32,51 @@ use super::state::{HwpDoc, HwpOp};
 use super::story::{obj_ids, obj_kinds};
 use super::session::room_id;
 use craft_collab_ot::seq::SeqOp;
-use super::table::{cell_key, cell_prop, Layout};
+use super::table::{cell_key, cell_prop, Layout, MAX_CELLS};
 use crate::model::table::Cell;
 
 /// 저장본 meta 한도(호스트의 collab-meta 한도와 같다).
 pub const META_LIMIT: usize = 2 * 1024 * 1024;
+
+/// `show` 하나가 보이는 표에 더할 수 있는 칸 수 합의 상한(표 하나의 상한 [`MAX_CELLS`]와 같다). 숨은 표의 칸은
+/// 문서에 닿지 않으니 세지 않는다. 저장 쪽([`super::session::id_table`])도 같은 상한을 넘으면 숨은 자료를 싣지
+/// 않는다(저장은 되는데 열 때만 실패하지 않게).
+pub const MAX_SHOW_CELLS: usize = MAX_CELLS;
+
+#[cfg(test)]
+thread_local! {
+    /// 시험이 작은 표로 상한을 넘겨 보도록 낮추는 값.
+    pub static SHOW_CAP: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_SHOW_CELLS) };
+}
+
+pub(crate) fn max_show() -> usize {
+    #[cfg(test)]
+    return SHOW_CAP.with(|c| c.get());
+    #[cfg(not(test))]
+    MAX_SHOW_CELLS
+}
+
+/// `show`가 `before`(숨은 자료까지 얹은 상태)를 `after`로 바꿀 때 보이는 표가 늘어난 칸 수의 합. 행·열 넣기뿐
+/// 아니라 숨은 표를 본문에 다시 넣어 드러내는 것도 센다(드러난 표는 칸 전부). 표마다 늘어난 몫만 더한다(줄어든
+/// 표로 상쇄하지 않는다). 행·열 목록이나 개체 넣기가 없으면 표가 늘지 않으니 문서를 걷지 않는다.
+pub(crate) fn show_growth(before: &HwpDoc, after: &HwpDoc, show: &[HwpOp]) -> usize {
+    let may_grow = show.iter().any(|op| match op {
+        HwpOp::Seq(s) => s.key.starts_with("rows:") || s.key.starts_with("cols:"),
+        HwpOp::Text(t) => !obj_ids(&t.delta).is_empty(),
+        HwpOp::Reg(_) => false,
+    });
+    if !may_grow {
+        return 0;
+    }
+    let len = |d: &HwpDoc, k: String| d.seqs.get(&k).map_or(0, |s| s.0.len());
+    let cells = |d: &HwpDoc, t: u64| len(d, format!("rows:{t}")).saturating_mul(len(d, format!("cols:{t}")));
+    let was = Reach::of(before).tables;
+    Reach::of(after)
+        .tables
+        .into_iter()
+        .map(|t| cells(after, t).saturating_sub(if was.contains(&t) { cells(before, t) } else { 0 }))
+        .fold(0, usize::saturating_add)
+}
 
 /// 한 번에 덮을 수 있는 op·그림 수(조작된 meta 방어).
 const MAX_KEYS: usize = 100_000;
@@ -268,11 +308,16 @@ fn check_show(st: &HwpDoc, keys: &Keys, show: &[HwpOp], dropped: &BTreeSet<&str>
         Some(next)
     };
     let after = next.as_ref().unwrap_or(st);
-    // 표 하나의 크기 상한: 숨은 자료와 같다(한 번에 키우는 칸 수 상한은 걸지 않는다).
+    // 표 하나의 크기 상한: 숨은 자료와 같다(받은 변경의 한 번에 키우는 칸 수 상한은 걸지 않는다).
     let grown: BTreeSet<&str> =
         show.iter().map(op_key).filter(|k| k.starts_with("rows:") || k.starts_with("cols:")).collect();
     for k in grown {
         crate::collab::table::check_size(after, k)?;
+    }
+    // 보이는 표를 키우는 칸 수 합의 상한(숨은 표는 세지 않는다). 저장 쪽도 같은 상한으로 싣지 않는다.
+    let added = show_growth(st, after, show);
+    if added > max_show() {
+        return Err(format!("hidden.show가 보이는 표를 너무 키운다(칸 {added}개)"));
     }
     if let Some(k) = in_use(after, dropped) {
         return Err(format!("hidden이 쓰는 서식 {k}를 지운다"));

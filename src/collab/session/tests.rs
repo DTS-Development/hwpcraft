@@ -1011,6 +1011,19 @@ fn undo_now(w: &mut Wire, c: usize, p: &mut Peer, redo: bool) {
     w.collect(c, p, false);
 }
 
+/// 시험이 낮춘 thread_local 상한. 스코프를 벗어나면(중간 단언이 실패해도) 옛 값으로 되돌린다.
+struct Lowered(&'static std::thread::LocalKey<std::cell::Cell<usize>>, usize);
+
+impl Drop for Lowered {
+    fn drop(&mut self) {
+        self.0.with(|c| c.set(self.1));
+    }
+}
+
+fn lower(cap: &'static std::thread::LocalKey<std::cell::Cell<usize>>, to: usize) -> Lowered {
+    Lowered(cap, cap.with(|c| c.replace(to)))
+}
+
 fn table_of(core: &DocumentCore) -> (usize, usize, u16, u16) {
     let (pi, ci) = crate::collab::table::tests::find_table(core);
     let crate::model::control::Control::Table(t) = &core.document.sections[0].paragraphs[pi].controls[ci] else {
@@ -1023,7 +1036,7 @@ fn table_of(core: &DocumentCore) -> (usize, usize, u16, u16) {
 /// resync하지 않는다. 되돌리기도 같다. 시험은 상한을 4칸으로 낮추고 행 셋(9칸)을 한 편집으로 넣는다.
 #[test]
 fn a_big_growth_is_sent_in_bundles_under_the_cap() {
-    crate::collab::table::GROW_CAP.with(|c| c.set(4));
+    let cap = lower(&crate::collab::table::GROW_CAP, 4);
     let (mut w, mut peers) = group(2, crate::collab::table::tests::table_doc);
     let (pi, ci, nr, _) = table_of(&peers[0].core);
     act(&mut w, 0, &mut peers[0], |d| {
@@ -1043,7 +1056,7 @@ fn a_big_growth_is_sent_in_bundles_under_the_cap() {
     sync(&mut w, &mut peers, 2);
     undo_now(&mut w, 1, &mut peers[1], false);
     sync(&mut w, &mut peers, 2);
-    crate::collab::table::GROW_CAP.with(|c| c.set(crate::collab::table::MAX_GROW_CELLS));
+    drop(cap);
     assert!(!peers[0].s.resyncing(), "되돌리기를 받은 쪽도 resync하지 않는다");
     assert_eq!(table_of(&peers[0].core).2, nr + 3);
     assert_eq!(cell_texts(&peers[0].core), cell_texts(&peers[1].core));
@@ -1053,7 +1066,7 @@ fn a_big_growth_is_sent_in_bundles_under_the_cap() {
 /// 되돌리는 것은 상한보다 많은 칸을 다시 넣어도 된다(sec S3).
 #[test]
 fn my_own_row_delete_is_not_held_to_the_growth_cap() {
-    crate::collab::table::GROW_CAP.with(|c| c.set(2));
+    let cap = lower(&crate::collab::table::GROW_CAP, 2);
     let (mut w, mut peers) = group(1, crate::collab::table::tests::table_doc);
     let (pi, ci, ..) = table_of(&peers[0].core);
     act(&mut w, 0, &mut peers[0], |c| {
@@ -1062,7 +1075,7 @@ fn my_own_row_delete_is_not_held_to_the_growth_cap() {
     assert!(peers[0].s.sc.has_pending(), "행 지우기를 쥐었다");
     let saved = peers[0].s.snapshot(&peers[0].core, false);
     undo_now(&mut w, 0, &mut peers[0], false);
-    crate::collab::table::GROW_CAP.with(|c| c.set(crate::collab::table::MAX_GROW_CELLS));
+    drop(cap);
     saved.expect("미확정 행 지우기가 있어도 저장한다");
     assert_eq!(table_of(&peers[0].core).2, 2, "되돌리면 행이 돌아온다");
 }
@@ -1392,7 +1405,7 @@ fn a_saved_copy_hiding_a_table_over_the_growth_cap_keeps_its_hidden_state() {
         d.delete_table_control_native(0, pi, ci).unwrap();
     });
     sync(&mut w, &mut peers, 2);
-    crate::collab::table::GROW_CAP.with(|c| c.set(4));
+    let cap = lower(&crate::collab::table::GROW_CAP, 4);
     let (bytes, meta, rev, warns) = peers[0].s.snapshot(&peers[0].core, false).unwrap();
     assert!(warns.is_empty(), "{warns:?}");
     let meta = wire(&meta);
@@ -1400,7 +1413,7 @@ fn a_saved_copy_hiding_a_table_over_the_growth_cap_keeps_its_hidden_state() {
     let mut core = DocumentCore::from_bytes(&bytes).unwrap();
     let mut s = Session::start(&mut core, rev, Some(0), &meta, false).unwrap();
     let warns = s.take_warns();
-    crate::collab::table::GROW_CAP.with(|c| c.set(crate::collab::table::MAX_GROW_CELLS));
+    drop(cap);
     assert!(warns.is_empty(), "숨은 자료를 버리지 않는다: {warns:?}");
     assert!(covers(&s.st, &peers[0].s.confirmed), "연 상태 = 확정 상태");
     peers.push(Peer { core, s });
@@ -2976,6 +2989,52 @@ fn a_late_joiner_lands_the_visible_difference() {
     assert!(s.take_warns().is_empty());
     assert!(covers(&s.st, &st), "확정 상태와 같다");
     assert_eq!(texts(&late), texts(&core), "문서도 같다");
+}
+
+/// 보이는 차이가 보이는 표를 키우는 칸 수 합에는 상한이 있다(core S1·sec S1): 넘으면 저장 쪽은 숨은 자료를
+/// 경고와 함께 통째로 싣지 않고, 받는 쪽은 그런 show가 든 hidden을 쓰지 않는다. 시험은 상한을 낮추고, 숨은
+/// 자료가 있는 저장본 뒤에 보이는 표에 넣은 행(칸 `nc`개)을 보이는 차이로 만든다.
+#[test]
+fn a_visible_difference_growing_tables_over_the_cap_is_not_carried() {
+    let (bytes, meta, rev, base) = hidden_fixture();
+    let mut core = DocumentCore::from_bytes(&bytes).unwrap();
+    let mut st = Session::start(&mut core, rev, Some(0), &meta, false).unwrap().st;
+    let (pi, ci, _, nc) = table_of(&core);
+    core.insert_table_row_native(0, pi, ci, 0, true).unwrap();
+    // 방 id로 잡는다(확정 상태처럼): 숨은 자료·show는 방 밖 id를 쓰지 못한다.
+    let from = max_id(&st) + 1;
+    let row = capture(&mut st, &mut core, &mut Counter(from)).unwrap();
+    assert!(row.iter().any(|op| hidden::op_key(op).starts_with("rows:")));
+    let save = || {
+        let (ids, carried, warns) = id_table(&st, &mut DocumentCore::from_bytes(&bytes).unwrap()).unwrap();
+        let mut meta = json!({ "ids": ids });
+        assert!(hidden::attach(&mut meta, &carried, hidden::META_LIMIT));
+        (meta, carried, warns)
+    };
+    let capped = |w: &[String]| w.iter().any(|w| w.contains("숨은 자료를 싣지 않았다"));
+    let (fits, _, warns) = save();
+    assert!(!capped(&warns), "{warns:?}");
+    assert!(fits.get("hidden").is_some(), "상한 안이면 숨은 자료를 싣는다");
+    {
+        let _cap = lower(&hidden::SHOW_CAP, nc as usize - 1);
+        let (over, carried, warns) = save();
+        assert!(capped(&warns), "{warns:?}");
+        assert!(carried.ops.is_empty() && carried.bins.is_empty() && carried.show.is_empty());
+        assert!(over.get("hidden").is_none(), "hidden 없이 저장한다: {over}");
+    }
+    // 받는 쪽: 같은 상한으로 넘는 show를 거절하고 hidden 없이 연다(상한 안이면 거절하지 않는다).
+    let mut m = meta.clone();
+    m["hidden"] = with_show(&meta["hidden"], &row);
+    let open = |cap: usize| {
+        let _cap = lower(&hidden::SHOW_CAP, cap);
+        let mut late = DocumentCore::from_bytes(&bytes).unwrap();
+        Session::start(&mut late, rev, Some(0), &m, false).map(|mut s| (s.take_warns(), s.st))
+    };
+    let (warns, opened) = open(nc as usize - 1).unwrap();
+    assert!(warns.iter().any(|w| w.contains("보이는 표를 너무 키운다")), "{warns:?}");
+    assert_eq!(opened, base, "숨은 자료도 얹지 않는다");
+    let within = open(nc as usize).map_or_else(|e| vec![e], |(w, _)| w);
+    assert!(!within.iter().any(|w| w.contains("너무 키운다")), "{within:?}");
 }
 
 /// 저장 쪽 확인 실패: 사본에 반영하지 못하는 보이는 차이는 싣지 않고 경고한다(저장은 보이는 문서로 한다).
