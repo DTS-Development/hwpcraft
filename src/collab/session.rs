@@ -20,9 +20,9 @@ use serde_json::{json, Value};
 
 use super::cursor::{shift, Pos};
 use super::engine::{
-    apply_local, apply_remote, body_key, capture, capture_step, capture_step_from, kept_key, open_state, InfoSeen, SECS,
+    apply_local, apply_remote, apply_remote_keyed, body_key, capture, capture_step, capture_step_from, kept_key, open_state, InfoSeen, SECS,
 };
-use super::formats::Keys;
+use super::formats::{KeyMemo, Keys};
 use super::hidden;
 use super::history::History;
 use super::object::{inner_key, inner_owner};
@@ -554,6 +554,8 @@ impl Session {
     /// [`Self::apply_changes`]의 반영 부분. 문서를 바꿨으면 `applied`를 세운다(실패해도 그 앞까지).
     fn take_changes(&mut self, core: &mut DocumentCore, changes: &[Value], applied: &mut bool) -> Result<(), String> {
         let mut embeds = false;
+        // 한 메시지의 변경들은 서식 열쇠 기억을 함께 쓴다(결정 32).
+        let mut keys = KeyMemo::default();
         if self.view_fix {
             let back = state_diff(&self.st, &self.confirmed);
             *applied = true;
@@ -590,7 +592,8 @@ impl Session {
             // 실패한 반영도 문서를 일부 바꿨을 수 있다.
             *applied = true;
             check_growth(&self.st, &r.local).map_err(|err| format!("받은 변경을 반영하지 못했다: {err}"))?;
-            apply_remote(&mut self.st, core, &r.local).map_err(|err| format!("받은 변경을 반영하지 못했다: {err}"))?;
+            apply_remote_keyed(&mut self.st, core, &r.local, &mut keys)
+                .map_err(|err| format!("받은 변경을 반영하지 못했다: {err}"))?;
             shift(&mut self.tracked, &r.local);
             self.hist.rebase(&r.local);
         }

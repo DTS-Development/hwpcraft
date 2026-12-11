@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use super::hidden::op_key;
 use super::memo::BodyMemo;
-use super::formats::{ensure_key, intern, sync_styles, Keys, Tbl, STY_PREFIX};
+use super::formats::{ensure_key, intern, sync_styles, KeyMemo, Keys, Tbl, STY_PREFIX};
 use super::object::{
     containers, ensure_bin, from_value, inner_key, inner_owner, keep_inner, obj_value, story_bins,
 };
@@ -487,6 +487,18 @@ fn section_sets(
 /// 본문 글 op는 바로 문단에 맞춘다. 표 속 op(행·열 목록, 칸 글·속성, 표 속성)와 개체 그릇 글 op는 상태에만
 /// 먼저 반영하고, 받기 전 배치와 글을 기억해 두었다가 끝에 바뀐 표·그릇마다 한 번 맞춘다.
 pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> Result<(), String> {
+    apply_remote_keyed(st, core, ops, &mut KeyMemo::default())
+}
+
+/// [`apply_remote`]에 서식 열쇠 기억을 이어 쓴다(한 메시지의 변경들이 함께 쓴다, 결정 32). 열쇠 -> 번호 표는 서식표
+/// 전체를 해시하니 변경마다 새로 셈하지 않는다. 서식표나 그림 자료를 바꿨을 수 있으면(서식·그림을 넣음, 스타일·구역·표를
+/// 맞춤, 개체를 지음) 기억을 비운다.
+pub(crate) fn apply_remote_keyed(
+    st: &mut HwpDoc,
+    core: &mut DocumentCore,
+    ops: &[HwpOp],
+    memo: &mut KeyMemo,
+) -> Result<(), String> {
     let mut touched = BTreeSet::new();
     // 칸 글 말고도 바뀐 것(행·열·칸 속성·표 속성)이 있는 표: 표 전체를 다시 흘리고 구역을 다시 조판한다.
     let mut heavy = BTreeSet::new();
@@ -514,6 +526,7 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
             }
             if r.key.starts_with(STY_PREFIX) {
                 st.apply(op).map_err(|e| e.to_string())?;
+                *memo = KeyMemo::default();
                 if sync_styles(&mut core.document, &st.reg)? {
                     core.rebuild_resolved_styles();
                 }
@@ -597,7 +610,7 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
                 sections,
                 ..
             } = &mut core.document;
-            let keys = Keys::of(doc_info, bin_data_content);
+            let keys = Keys::with_memo(doc_info, bin_data_content, std::mem::take(memo));
             let mut need = used_keys(&after);
             story_bins(st, &after, &mut need);
             for &(id, kind) in &new_objs {
@@ -629,7 +642,13 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
                 if let Some(e) = err {
                     return Err(e);
                 }
-                break (r.map_err(|e| e.to_string())?, pj.fresh, pj.made);
+                // 개체를 지으면 서식·그림을 넣었을 수 있다.
+                let built = !(pj.fresh.is_empty() && pj.made.is_empty() && pj.added.is_empty());
+                let (fresh, made) = (pj.fresh, pj.made);
+                if !built {
+                    *memo = keys.into_memo();
+                }
+                break (r.map_err(|e| e.to_string())?, fresh, made);
             }
             if interned {
                 return Err(format!("서식 열쇠 {}를 넣었는데 찾지 못한다", missing[0]));
@@ -679,6 +698,9 @@ pub fn apply_remote(st: &mut HwpDoc, core: &mut DocumentCore, ops: &[HwpOp]) -> 
             inner: &inner,
         };
         sync_tables(st, core, &seen, &old_lay, &old_story)?;
+    }
+    if synced || !secs.is_empty() {
+        *memo = KeyMemo::default();
     }
     let numbered = sync_sections(st, core, &secs)?;
     let shaped =

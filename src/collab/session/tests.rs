@@ -2228,6 +2228,73 @@ fn many_changes_in_one_message_paginate_once() {
     assert!(got == screens(&b.core), "화면이 전체 다시 짠 것과 같다");
 }
 
+/// 한 메시지의 변경들은 서식 열쇠 기억을 함께 쓴다(결정 32): 열쇠 -> 번호 표를 변경마다 새로 만들지 않는다. 새 서식·그림이
+/// 섞여도 결과는 하나씩 받은 것과 같다.
+#[test]
+fn many_changes_in_one_message_share_the_format_keys() {
+    use crate::collab::formats::REV_BUILDS;
+    let mut core = DocumentCore::new_empty();
+    core.create_blank_document_native().unwrap();
+    for i in 0..6 {
+        core.insert_text_native(0, i, 0, &"한 메시지에 여러 변경을 받는 문단. ".repeat(3)).unwrap();
+        core.split_paragraph_native(0, i, 1, None).unwrap();
+    }
+    let bytes = core.export_hwp_native().unwrap();
+    let open = || peer(DocumentCore::from_bytes(&bytes).unwrap(), 0, &Value::Null, false);
+    // b는 한 메시지로, c는 변경마다 받는다.
+    let (mut a, mut b, mut c) = (open(), open(), open());
+    lease(&mut a, 10_000);
+    lease(&mut b, 20_000);
+    lease(&mut c, 30_000);
+    let mut hub = Hub::new(3);
+    let builds = |f: &mut dyn FnMut()| {
+        let before = REV_BUILDS.with(|n| n.get());
+        f();
+        REV_BUILDS.with(|n| n.get()) - before
+    };
+    let screens = |c: &DocumentCore| -> Vec<String> {
+        (0..c.page_count()).map(|n| c.render_page_svg_native(n).unwrap()).collect()
+    };
+
+    // 글만 바꾼 변경 5개: 한 메시지로 받아도 표를 만드는 횟수는 변경 하나를 받을 때와 같다.
+    let mut one = 0;
+    for i in 0..5 {
+        a.core.insert_text_native(0, i, 0, "다").unwrap();
+        assert_eq!(a.s.edited(&mut a.core, false, 0.0), Edited::Sent);
+        hub.collect(0, &mut a);
+        hub.deliver(0, &mut a);
+        let n = builds(&mut || hub.deliver(2, &mut c));
+        if i == 0 {
+            one = n;
+        }
+    }
+    let five = builds(&mut || hub.deliver(1, &mut b));
+    assert!(one > 0, "변경 하나도 열쇠를 찾는다");
+    assert_eq!(five, one, "한 메시지의 변경 5개가 열쇠 -> 번호 표를 새로 만든 횟수");
+
+    // 새 글자 모양·문단 모양·그림을 넣는 변경이 섞인 메시지: 기억을 비우고 다시 셈해 하나씩 받은 것과 같다.
+    let edits: [&dyn Fn(&mut DocumentCore); 6] = [
+        &|d| drop(d.apply_char_format_native(0, 0, 1, 6, r#"{"bold":true}"#).unwrap()),
+        &|d| drop(d.insert_text_native(0, 0, 3, "굵은 글 안").unwrap()),
+        &|d| drop(d.insert_picture_native(0, 2, 0, &[], &png(7), 2000, 1500, 2, 2, "png", "", None, None).unwrap()),
+        &|d| drop(d.insert_text_native(0, 3, 0, "그림 뒤").unwrap()),
+        &|d| drop(d.apply_para_format_native(0, 4, r#"{"alignment":"center"}"#).unwrap()),
+        &|d| drop(d.apply_char_format_native(0, 5, 0, 4, r#"{"italic":true}"#).unwrap()),
+    ];
+    for edit in edits {
+        edit(&mut a.core);
+        assert_eq!(a.s.edited(&mut a.core, false, 0.0), Edited::Sent);
+        hub.collect(0, &mut a);
+        hub.deliver(0, &mut a);
+        hub.deliver(2, &mut c);
+    }
+    hub.deliver(1, &mut b);
+    assert!(!b.s.resyncing() && !c.s.resyncing());
+    assert_eq!(b.s.st.canon(), a.s.st.canon());
+    assert_eq!(c.s.st.canon(), a.s.st.canon());
+    assert!(screens(&b.core) == screens(&c.core), "한 메시지로 받은 화면이 하나씩 받은 것과 같다");
+}
+
 /// 키마다 하는 잡기는 서식표에 새로 생긴 항목만 본다(W2). 새 글자 모양은 그래도 함께 간다.
 #[test]
 fn a_key_looks_only_at_new_format_entries() {

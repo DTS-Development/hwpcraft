@@ -147,15 +147,23 @@ fn bin_hash(c: &BinDataContent) -> Value {
     v
 }
 
+#[cfg(test)]
+thread_local! {
+    /// 열쇠 -> 번호 표를 만든 횟수(시험용).
+    pub(crate) static REV_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// 문서 서식표의 번호 <-> 열쇠. 만든 뒤 서식표가 바뀌면 새로 만든다(번호 기준 기억을 오래 들고 있지 않는다).
 pub struct Keys<'a> {
     info: &'a DocInfo,
     bins: &'a [BinDataContent],
-    memo: RefCell<Memo>,
+    memo: RefCell<KeyMemo>,
 }
 
+/// [`Keys`]가 번호 <-> 열쇠를 셈한 기억. 서식표·그림 자료가 그대로인 동안만 다른 [`Keys`]에 넘겨 쓴다
+/// ([`Keys::with_memo`]).
 #[derive(Default)]
-struct Memo {
+pub(crate) struct KeyMemo {
     fwd: HashMap<(Tbl, usize), (String, Value)>,
     rev: HashMap<Tbl, HashMap<String, usize>>,
     bins: HashMap<u16, Value>,
@@ -168,11 +176,21 @@ impl<'a> Keys<'a> {
     }
 
     pub fn of(info: &'a DocInfo, bins: &'a [BinDataContent]) -> Self {
+        Self::with_memo(info, bins, KeyMemo::default())
+    }
+
+    /// 앞서 같은 서식표·그림 자료로 셈한 기억을 이어 쓴다. 그 뒤에 서식표나 그림 자료가 바뀌었으면 빈 기억을 줘야 한다.
+    pub(crate) fn with_memo(info: &'a DocInfo, bins: &'a [BinDataContent], memo: KeyMemo) -> Self {
         Keys {
             info,
             bins,
-            memo: RefCell::new(Memo::default()),
+            memo: RefCell::new(memo),
         }
+    }
+
+    /// 셈한 기억을 꺼낸다([`Self::with_memo`]로 이어 쓴다).
+    pub(crate) fn into_memo(self) -> KeyMemo {
+        self.memo.into_inner()
     }
 
     /// bin 참조(1부터, 0 = 없음) -> 바이트 해시 열쇠(내용이 없는 참조는 번호 그대로).
@@ -353,6 +371,8 @@ impl<'a> Keys<'a> {
     /// 이 문서에서 열쇠 `key`의 번호.
     pub fn find(&self, t: Tbl, key: &str) -> Option<usize> {
         if !self.memo.borrow().rev.contains_key(&t) {
+            #[cfg(test)]
+            REV_BUILDS.with(|n| n.set(n.get() + 1));
             let mut index = HashMap::new();
             for i in 0..t.len(self.info) {
                 if let Some(k) = self.key(t, i) {
