@@ -1381,6 +1381,38 @@ fn a_late_joiner_with_hidden_state_follows_merge_split_and_row_undo() {
     assert!(cell_texts(&peers[2].core).concat().contains("칸4"), "{:?}", cell_texts(&peers[2].core));
 }
 
+/// 받은 묶음의 칸 수 상한(`MAX_GROW_CELLS`)은 저장본 숨은 자료에 걸지 않는다: 상한보다 큰 표를 지운 저장본으로
+/// 늦게 온 쪽도 숨은 자료를 버리지 않고, 지운 쪽의 되돌리기를 받는다. 시험은 상한을 4칸으로 낮추고 6칸 표를 지운다.
+#[test]
+fn a_saved_copy_hiding_a_table_over_the_growth_cap_keeps_its_hidden_state() {
+    let (mut w, mut peers) = group(2, crate::collab::table::tests::table_doc);
+    let (pi, ci, nr, _) = table_of(&peers[0].core);
+    let before = cell_texts(&peers[0].core);
+    act(&mut w, 1, &mut peers[1], |d| {
+        d.delete_table_control_native(0, pi, ci).unwrap();
+    });
+    sync(&mut w, &mut peers, 2);
+    crate::collab::table::GROW_CAP.with(|c| c.set(4));
+    let (bytes, meta, rev, warns) = peers[0].s.snapshot(&peers[0].core, false).unwrap();
+    assert!(warns.is_empty(), "{warns:?}");
+    let meta = wire(&meta);
+    assert!(meta.get("hidden").is_some(), "지운 표가 숨은 자료로 실린다: {meta}");
+    let mut core = DocumentCore::from_bytes(&bytes).unwrap();
+    let mut s = Session::start(&mut core, rev, Some(0), &meta, false).unwrap();
+    let warns = s.take_warns();
+    crate::collab::table::GROW_CAP.with(|c| c.set(crate::collab::table::MAX_GROW_CELLS));
+    assert!(warns.is_empty(), "숨은 자료를 버리지 않는다: {warns:?}");
+    assert!(covers(&s.st, &peers[0].s.confirmed), "연 상태 = 확정 상태");
+    peers.push(Peer { core, s });
+    w.seen.push(0);
+    sync(&mut w, &mut peers, 2);
+    undo_now(&mut w, 1, &mut peers[1], false);
+    sync(&mut w, &mut peers, 2);
+    assert!(!peers[2].s.resyncing(), "늦게 온 쪽이 되돌리기를 받는다");
+    assert_eq!(table_of(&peers[2].core).2, nr);
+    assert_eq!(cell_texts(&peers[2].core), before);
+}
+
 /// 동시 행·열 넣기가 만난 칸은 속성 열쇠 없이 기본값으로 그려진다. 저장본을 다시 열면 같은 값이 열쇠로 생기니,
 /// 저장본은 그 열쇠를 지우는 op를 실어 늦게 온 사람의 상태를 남과 똑같이 맞춘다(경고 없이).
 #[test]
@@ -1597,20 +1629,6 @@ fn a_tampered_hidden_meta_is_refused_whole() {
         h["ops"] = wire_out(&ops);
         h
     };
-    // 상한 안이지만 숨은 표를 한 번에 9만 칸으로 짓는 op(sec S3).
-    let grown_table = {
-        let line = |k: &str, n: u64, from: u64| -> Vec<HwpOp> {
-            (0..n)
-                .map(|i| HwpOp::Seq(KeyedSeq { key: format!("{k}:900001"), op: SeqOp::Ins { i: i as usize, id: from + i, v: json!({}) } }))
-                .collect()
-        };
-        let mut ops = line("rows", 300, 900_002);
-        ops.extend(line("cols", 300, 910_002));
-        let mut h = h.clone();
-        h["n"] = json!(ops.len() + h["bins"].as_array().map_or(0, Vec::len));
-        h["ops"] = wire_out(&ops);
-        h
-    };
     // 숨은 표 행 하나에 방 id 범위 밖 id: 연 쪽의 임대 청을 막는다(sec W3).
     let far_id = {
         let op = HwpOp::Seq(KeyedSeq { key: "rows:900001".into(), op: SeqOp::Ins { i: 0, id: 1 << 60, v: json!({}) } });
@@ -1622,7 +1640,6 @@ fn a_tampered_hidden_meta_is_refused_whole() {
     let cases: Vec<(&str, Value, &str)> = vec![
         ("객체가 아님", json!("x"), "객체가 아니다"),
         ("큰 숨은 표", huge_table, "너무 크다"),
-        ("숨은 표 한 번에 키우기", grown_table, "한 번에 너무 키운다"),
         ("보이는 표 비우기", emptied, "보이는 자료를 바꾼다"),
         ("방 밖 id", far_id, "방 밖 id"),
         ("쓰는 서식 지우기", used_format, "쓰는 서식"),
@@ -2574,7 +2591,19 @@ fn a_tampered_show_is_refused_whole() {
     let mut oversize = with_show(&h, &[]);
     oversize["show"] = json!(vec![json!({ "t": "reg", "key": "o:1", "v": 1 }); 100_001]);
     oversize["n"] = json!(100_001 + h["ops"].as_array().unwrap().len() + h["bins"].as_array().map_or(0, Vec::len));
+    // 숨은 표를 상한(칸 수)보다 크게 짓는 show: 숨은 자료와 같은 표 크기 상한으로 사본 검사에서 거절한다.
+    let huge = {
+        let line = |k: &str, n: u64, from: u64| -> Vec<HwpOp> {
+            (0..n)
+                .map(|i| HwpOp::Seq(KeyedSeq { key: format!("{k}:900001"), op: SeqOp::Ins { i: i as usize, id: from + i, v: json!({}) } }))
+                .collect()
+        };
+        let mut ops = line("rows", 1100, 900_002);
+        ops.extend(line("cols", 1000, 910_002));
+        ops
+    };
     let cases: Vec<(&str, Value, &str)> = vec![
+        ("큰 표", with_show(&h, &huge), "너무 크다"),
         ("show 배열 아님", { let mut h = with_show(&h, &[]); h["show"] = json!({}); h }, "show가 배열이 아니다"),
         ("show op 꼴", { let mut h = with_show(&h, &[]); h["show"] = json!([{ "bogus": 1 }]); h["n"] = json!(h["n"].as_u64().unwrap() + 1); h }, "show를 읽지 못했다"),
         ("구역 목록", with_show(&h, &[HwpOp::Seq(KeyedSeq { key: crate::collab::engine::SECS.into(), op: SeqOp::Del { i: 0, id: 1 } })]), "show 열쇠 꼴: secs"),

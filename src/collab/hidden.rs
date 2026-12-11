@@ -194,7 +194,8 @@ pub fn overlay(st: &mut HwpDoc, keys: &Keys, hidden: &Value) -> Result<Laid, Str
             return Err(format!("hidden이 방 밖 id를 쓴다: {}", op_key(op)));
         }
     }
-    crate::collab::table::check_growth(st, &ops)?;
+    // 받은 묶음의 칸 수 상한(`MAX_GROW_CELLS`)은 걸지 않는다: 저장본은 상한보다 큰 표를 지운 상태도 싣는다. 표 하나의
+    // 크기 상한(`check_size`)은 얹은 뒤 아래에서 본다.
     // 사본에 얹어 보고, 보이는 자료를 바꾸지 않았는지 본다.
     let mut next = st.clone();
     for op in &ops {
@@ -266,6 +267,12 @@ fn check_show(st: &HwpDoc, keys: &Keys, show: &[HwpOp], dropped: &BTreeSet<&str>
         Some(next)
     };
     let after = next.as_ref().unwrap_or(st);
+    // 표 하나의 크기 상한: 숨은 자료와 같다(한 번에 키우는 칸 수 상한은 걸지 않는다).
+    let grown: BTreeSet<&str> =
+        show.iter().map(op_key).filter(|k| k.starts_with("rows:") || k.starts_with("cols:")).collect();
+    for k in grown {
+        crate::collab::table::check_size(after, k)?;
+    }
     if let Some(k) = in_use(after, dropped) {
         return Err(format!("hidden이 쓰는 서식 {k}를 지운다"));
     }

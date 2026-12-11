@@ -859,7 +859,6 @@ fn land_show(st: &mut HwpDoc, core: &mut DocumentCore, show: &[HwpOp]) -> Result
     if show.is_empty() {
         return Ok(());
     }
-    check_growth(st, show)?;
     apply_remote(st, core, show)?;
     let again = capture(&mut st.clone(), core, &mut Counter(SCRATCH_IDS))?;
     // 서식 내용(`k:`) set은 보지 않는다: 잡기는 서식표 항목 중 상태에 없는 것을 모두 내는데, 숨은 자료가
