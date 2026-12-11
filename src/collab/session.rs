@@ -502,6 +502,12 @@ impl Session {
                 probe.apply(&op).map_err(|e| e.to_string())?;
             }
             let mut st = self.st.clone();
+            // 저장하고 다시 연 사본은 상태와 조금 다를 수 있다(HWPX는 빈 칸 문단의 모양 열쇠가 바뀐다). 되돌림은 문서가
+            // 상태와 같다고 보고 맞추니, 상태 사본을 먼저 사본에 맞춘다(결정 34). 잃은 차이는 아래 `id_table`이 확정
+            // 상태와 견주어 싣는다.
+            if !inv.is_empty() {
+                capture_step(&mut st, &mut snap, &mut Counter(SCRATCH_IDS))?;
+            }
             apply_remote(&mut st, &mut snap, &inv)?;
             bytes = export(&snap)?;
             snap = reopen(&bytes)?;

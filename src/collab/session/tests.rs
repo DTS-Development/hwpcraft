@@ -1545,6 +1545,41 @@ fn a_viewer_snapshot_leaves_out_its_own_fix() {
     }
 }
 
+/// 편집 쪽이 미확정 맞춤(빈 칸 문단)과 그 칸에 친 글을 가진 채 저장해도 저장본은 확정 상태다(결정 34). HWPX는 다시
+/// 열면 빈 칸 문단의 모양 열쇠가 바뀌어, 상태 사본을 다시 연 사본에 먼저 맞춘 뒤 미확정 편집을 되돌린다.
+#[test]
+fn a_pending_fix_on_a_wiped_cell_still_saves_the_confirmed_state() {
+    for (hwpx, typed) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (mut w, mut peers) = group(2, mixed_doc);
+        let st = &peers[0].s.st;
+        let cell = st.text.0.keys().find(|k| k.starts_with("c:")).unwrap().clone();
+        let mut d = Delta::new();
+        d.push(DOp::Delete(st.story(&cell).target_len()));
+        let wipe = json!({ "seq": 1, "data": { "ops": wire_out(&[text_op(&cell, d)]) } });
+        w.log.push((0, 99, wipe));
+        let before = cell_texts(&peers[1].core);
+        w.deliver(1, &mut peers[1], usize::MAX);
+        let e = &mut peers[1];
+        assert!(e.s.sc.has_pending(), "편집 쪽은 맞춤을 미확정으로 갖는다");
+        if typed {
+            // 지워진 칸에 바로 글을 친다(아직 보내지 않음).
+            let after = cell_texts(&e.core);
+            let n = (0..after.len()).find(|&i| after[i] != before[i]).expect("지워진 칸");
+            let (pi, ci, ..) = table_of(&e.core);
+            e.core.insert_text_in_cell_native(0, pi, ci, n, 0, 0, "지운 칸에 친 글").unwrap();
+            e.s.edited(&mut e.core, false, 0.0);
+            assert_eq!(cell_texts(&e.core)[n], "지운 칸에 친 글");
+        }
+        let confirmed = e.s.confirmed.canon();
+        let (bytes, meta, rev, warns) =
+            e.s.snapshot(&e.core, hwpx).unwrap_or_else(|err| panic!("hwpx {hwpx} typed {typed}: {err}"));
+        assert!(known(&warns), "{warns:?}");
+        let mut core = DocumentCore::from_bytes(&bytes).unwrap();
+        let late = Session::start(&mut core, rev, Some(rev), &wire(&meta), false).unwrap();
+        assert_eq!(late.st.canon(), confirmed, "늦게 온 쪽 상태 = 확정 상태 (hwpx {hwpx} typed {typed})");
+    }
+}
+
 /// 저장본 서식표에는 확정 상태에 없는 서식(미확정 편집이 만든 것 — 저장할 때 걷어 내도 서식표에는 남는다)이 있을
 /// 수 있다. 늦게 온 쪽이 그것을 `k:`로 갖고 있으면 같은 서식을 쓸 때 남에게 서식 내용을 보내지 않아, 받은 쪽이
 /// 서식을 찾지 못한다. 숨은 자료가 그 `k:`를 지워 보내 늦게 온 쪽이 서식 내용을 함께 보내게 한다.
