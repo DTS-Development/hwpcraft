@@ -269,8 +269,9 @@ export function createCollabSync(deps: CollabSyncDeps) {
     if (!cursorsOn || !Array.isArray(list)) return;
     const next = new Map<string, { name: string; color: string; anchor: Pos | null; head: Pos | null }>();
     for (const c of list as Array<Record<string, unknown>>) {
-      // 서버(doc-sync)는 conn을 정수로 준다. 문자열도 받고, 키는 문자열로 맞춘다.
-      const conn = typeof c?.conn === 'string' ? c.conn : num(c?.conn) !== undefined ? String(c.conn) : null;
+      // 서버(doc-sync)는 conn을 1부터 늘어나는 정수로 준다. 안전한 정수 범위의 0 이상 정수나 문자열만 받고, 키는 문자열로 맞춘다.
+      const raw = c?.conn;
+      const conn = typeof raw === 'string' ? raw : typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0 ? String(raw) : null;
       if (conn === null || c.region !== 'doc') continue;
       const pos = (c.pos ?? {}) as Record<string, unknown>;
       const asPos = (v: unknown): Pos | null => {
