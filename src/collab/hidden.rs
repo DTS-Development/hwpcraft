@@ -116,7 +116,8 @@ pub fn attach(meta: &mut Value, c: &Carried, limit: usize) -> bool {
         h["show"] = wire_out(&c.show);
     }
     meta["hidden"] = h;
-    if serde_json::to_vec(meta).map_or(true, |b| b.len() > limit) {
+    // 한도가 없으면(저장 쪽이 얹어 보는 사본) 크기를 재지 않는다.
+    if limit != usize::MAX && serde_json::to_vec(meta).map_or(true, |b| b.len() > limit) {
         if let Some(o) = meta.as_object_mut() {
             o.remove("hidden");
         }

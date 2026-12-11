@@ -553,7 +553,7 @@ impl Session {
 
     /// [`Self::apply_changes`]의 반영 부분. 문서를 바꿨으면 `applied`를 세운다(실패해도 그 앞까지).
     fn take_changes(&mut self, core: &mut DocumentCore, changes: &[Value], applied: &mut bool) -> Result<(), String> {
-        let mut moved = false;
+        let mut embeds = false;
         if self.view_fix {
             let back = state_diff(&self.st, &self.confirmed);
             *applied = true;
@@ -581,7 +581,8 @@ impl Session {
             for op in &r.confirmed {
                 self.confirmed.apply(op).map_err(|err| format!("확정 상태에 반영하지 못했다: {err}"))?;
             }
-            moved |= !r.confirmed.is_empty();
+            // 한 개체가 두 자리에 생기는 것은 확정 op가 개체를 넣을 때뿐이다: 그때만 확정 상태 전체를 센다.
+            embeds |= r.confirmed.iter().any(|op| matches!(op, HwpOp::Text(t) if !obj_ids(&t.delta).is_empty()));
             if r.local.is_empty() {
                 continue;
             }
@@ -593,7 +594,7 @@ impl Session {
             shift(&mut self.tracked, &r.local);
             self.hist.rebase(&r.local);
         }
-        if moved {
+        if embeds {
             *applied |= self.drop_dup_objs(core)?;
         }
         Ok(())
@@ -952,6 +953,7 @@ pub fn id_table(live: &HwpDoc, snap: &mut DocumentCore) -> Result<(Vec<u64>, hid
     } else {
         lay(&carried)
     };
+    let mut same = false;
     let mut probe = match first {
         Ok((p, _)) => Some(p),
         Err(e) => {
@@ -970,10 +972,15 @@ pub fn id_table(live: &HwpDoc, snap: &mut DocumentCore) -> Result<(Vec<u64>, hid
             })
             .collect();
         // 저장본에 바이트가 없는 그림 자료는 어차피 싣지 못한다(따로 경고): 그것만 다른 것은 맞은 것으로 본다.
-        let mut want = live.clone();
-        for k in &carried.lost_bins {
-            want.reg.0.remove(k);
-        }
+        let want = if carried.lost_bins.is_empty() {
+            std::borrow::Cow::Borrowed(live)
+        } else {
+            let mut w = live.clone();
+            for k in &carried.lost_bins {
+                w.reg.0.remove(k);
+            }
+            std::borrow::Cow::Owned(w)
+        };
         let landed = lay(&carried).and_then(|(mut p, l)| {
             let show = l.map(|l| l.show).unwrap_or_default();
             land_show(&mut p, snap, &show)?;
@@ -987,6 +994,8 @@ pub fn id_table(live: &HwpDoc, snap: &mut DocumentCore) -> Result<(Vec<u64>, hid
             Ok(p) => {
                 carried.skipped.clear();
                 probe = Some(p);
+                // 위에서 확정 상태와 견줬다(`want`는 잃은 그림 자료만 뺀 것: 잃은 것이 있으면 아래 확인을 하지 않는다).
+                same = true;
             }
             Err(e) => {
                 carried.show.clear();
@@ -1023,7 +1032,7 @@ pub fn id_table(live: &HwpDoc, snap: &mut DocumentCore) -> Result<(Vec<u64>, hid
                 .map(|(k, _)| k.as_str())
                 .take(5)
                 .collect();
-            if !same_but_formats(&probe, live) || !lacking.is_empty() {
+            if !(same || same_but_formats(&probe, live)) || !lacking.is_empty() {
                 warns.push(format!("저장본과 숨은 자료로 확정 상태를 만들지 못했다: {}", lacking.join(", ")))
             }
         }
@@ -1054,15 +1063,28 @@ fn forget_new(st: &mut HwpDoc, ops: &[HwpOp], inv: &[HwpOp]) {
 }
 
 /// 서식 내용(`k:`)은 문서가 쓰지 않는 것도 남아 있을 수 있어 빼고 비교한다(내용이 이름이라 무해하다).
+/// `canon()` 비교와 같다(빈 스토리·빈 목록은 없는 것과 같다). 상태를 복제하지 않고 함께 걷는다.
 fn same_but_formats(a: &HwpDoc, b: &HwpDoc) -> bool {
-    let strip = |d: &HwpDoc| {
-        let mut d = d.clone();
-        d.reg
-            .0
-            .retain(|k, _| !k.starts_with(super::formats::K_PREFIX));
-        d.canon()
-    };
-    strip(a) == strip(b)
+    fn texts(d: &HwpDoc) -> impl Iterator<Item = (&String, &Delta)> {
+        d.text.0.iter().filter(|(_, t)| !t.is_empty())
+    }
+    fn regs(d: &HwpDoc) -> impl Iterator<Item = (&String, &Value)> {
+        d.reg.0.iter().filter(|(k, _)| !k.starts_with(super::formats::K_PREFIX))
+    }
+    fn seqs(d: &HwpDoc) -> impl Iterator<Item = (&String, &craft_collab_ot::seq::SeqDoc)> {
+        d.seqs.iter().filter(|(_, s)| !s.0.is_empty())
+    }
+    let same = regs(a).eq(regs(b)) && seqs(a).eq(seqs(b)) && texts(a).eq(texts(b));
+    #[cfg(test)]
+    {
+        let strip = |d: &HwpDoc| {
+            let mut d = d.clone();
+            d.reg.0.retain(|k, _| !k.starts_with(super::formats::K_PREFIX));
+            d.canon()
+        };
+        assert_eq!(same, strip(a) == strip(b), "복제 없는 비교가 canon 비교와 다르다");
+    }
+    same
 }
 
 /// 같은 모양의 두 상태에서 `fresh id -> live id` 짝. 구역 차례, 스토리의 개체 차례, 표의 행·열 차례, 개체 속
